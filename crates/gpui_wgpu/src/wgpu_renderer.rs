@@ -1,3 +1,4 @@
+// Modified for CTRL on 2026-12-07. Use the wgpu 30 surface color space and queue presentation APIs.
 use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
@@ -569,6 +570,7 @@ impl WgpuRenderer {
                 .unwrap_or(wgpu::PresentMode::Fifo),
             desired_maximum_frame_latency: 2,
             alpha_mode,
+            color_space: wgpu::SurfaceColorSpace::Srgb,
             view_formats: vec![],
         };
         // Configure the surface immediately. The adapter selection process already validated
@@ -1619,7 +1621,7 @@ impl WgpuRenderer {
                         "instance buffer size grew too large: {}",
                         self.instance_buffer_capacity
                     );
-                    frame.present();
+                    self.resources().queue.present(frame);
                     // External compositor bookkeeping (`mark_processed`/
                     // `drain_pending_removals`, below) is intentionally skipped on
                     // this give-up path: the main encoder above was never
@@ -1636,7 +1638,7 @@ impl WgpuRenderer {
             self.resources()
                 .queue
                 .submit(std::iter::once(encoder.finish()));
-            frame.present();
+            self.resources().queue.present(frame);
 
             // Only now that the frame actually landed on the queue: record that
             // every slot referenced this frame was processed (composed and drawn,

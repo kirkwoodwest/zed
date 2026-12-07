@@ -1,3 +1,4 @@
+// Modified for CTRL on 2026-12-07. Use the wgpu 30 Metal instance API.
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -106,9 +107,10 @@ mod macos {
             anyhow::bail!("cannot create external wgpu context from a null Metal device");
         }
 
-        let instance = unsafe {
-            wgpu::Instance::from_hal::<wgpu::hal::api::Metal>(wgpu::hal::metal::Instance {})
-        };
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
         let Some(hal_instance) = (unsafe { instance.as_hal::<wgpu::hal::api::Metal>() }) else {
             anyhow::bail!("external compositor wgpu instance is not backed by Metal");
         };

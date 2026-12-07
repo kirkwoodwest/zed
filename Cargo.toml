@@ -1,3 +1,4 @@
+# Modified for CTRL on 2026-12-07. Align wgpu and Core Foundation with the CTRL Editor and Tunnel dependency graph.
 [workspace]
 resolver = "2"
 members = [
@@ -566,7 +567,7 @@ cocoa = "=0.26.0"
 cocoa-foundation = "=0.2.0"
 const_format = "0.2"
 convert_case = "0.11.0"
-core-foundation = "=0.10.0"
+core-foundation = "=0.10.1"
 core-foundation-sys = "0.8.6"
 core-video = { version = "0.5.2", features = ["metal"] }
 cpal = "0.17"
@@ -846,7 +847,7 @@ which = "6.0.0"
 wasm-bindgen = "0.2.120"
 web-time = "1.1.0"
 webrtc-sys = "0.3.23"
-wgpu = "29.0.4"
+wgpu = "=30.0.1"
 windows-core = "0.62"
 yaml-rust2 = "0.8"
 yawc = "0.2.5"

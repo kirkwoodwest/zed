@@ -1,3 +1,4 @@
+// Modified for CTRL on 2026-12-07. Specify the wgpu 30 surface color space.
 #[cfg(not(target_family = "wasm"))]
 use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
@@ -375,6 +376,7 @@ impl WgpuContext {
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
+            color_space: wgpu::SurfaceColorSpace::Srgb,
             view_formats: vec![],
         };
 

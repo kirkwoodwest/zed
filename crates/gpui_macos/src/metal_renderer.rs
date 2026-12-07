@@ -1,3 +1,4 @@
+// Modified for CTRL on 2026-12-07. Skip Metal sampling when the wgpu producer wait fails.
 use crate::metal_atlas::MetalAtlas;
 use anyhow::Result;
 use block::ConcreteBlock;
@@ -1743,6 +1744,10 @@ impl MetalRenderer {
                 timeout: Some(Duration::from_secs(1)),
             }) {
                 log::warn!("waiting for macOS external wgpu composition failed: {error}");
+                // The native Metal queue cannot sample from an unfinished wgpu submission.
+                for outcome in outcomes.values_mut() {
+                    *outcome = MacComposeOutcome::Skipped;
+                }
             }
         }
         outcomes

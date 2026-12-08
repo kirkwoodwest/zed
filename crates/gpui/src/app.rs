@@ -209,6 +209,14 @@ impl Application {
         }));
     }
 
+    /// Retains application state for a platform driven by an existing event loop.
+    ///
+    /// The caller initializes and updates the application on the platform's UI thread.
+    /// See also [`Application::run`] for platforms that own their event loop.
+    pub fn into_embedded(self) -> Rc<AppCell> {
+        self.0
+    }
+
     /// Register a handler to be invoked when the platform instructs the application
     /// to open one or more URLs.
     pub fn on_open_urls<F>(&self, mut callback: F) -> &Self

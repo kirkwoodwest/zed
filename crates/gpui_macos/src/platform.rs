@@ -1,7 +1,7 @@
 use crate::{
     BoolExt, MacDispatcher, MacDisplay, MacKeyboardLayout, MacKeyboardMapper, MacWindow,
     events::key_to_native, ns_string, pasteboard::Pasteboard, renderer,
-    set_active_window_cursor_style,
+    set_active_window_cursor_style, window::EmbeddedSurface,
 };
 use anyhow::{Context as _, anyhow};
 use block::ConcreteBlock;
@@ -29,9 +29,10 @@ use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, ForegroundExecutor,
-    KeyContext, Keymap, Menu, MenuItem, OsMenu, OwnedMenu, PathPromptOptions, Platform,
+    KeyContext, Keymap, Menu, MenuItem, OsMenu, OwnedMenu, PathPromptOptions, Pixels, Platform,
     PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, Result, SystemMenuType, Task, ThermalState, WindowAppearance, WindowParams,
+    PlatformWindow, Result, Size, SystemMenuType, Task, ThermalState, WindowAppearance,
+    WindowParams,
 };
 use gpui_util::{ResultExt, new_std_command};
 use itertools::Itertools;
@@ -50,7 +51,7 @@ use std::{
     ffi::{CStr, OsStr, c_void},
     os::{raw::c_char, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
-    ptr,
+    ptr::{self, NonNull},
     rc::Rc,
     slice, str,
     sync::{
@@ -163,12 +164,18 @@ unsafe fn build_classes() {
 
 pub struct MacPlatform(Mutex<MacPlatformState>);
 
+struct EmbeddedPlatform {
+    parent: Option<(NonNull<Object>, Size<Pixels>)>,
+    surface: Option<EmbeddedSurface>,
+}
+
 pub(crate) struct MacPlatformState {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
     headless: bool,
+    embedded: Option<EmbeddedPlatform>,
     general_pasteboard: Pasteboard,
     find_pasteboard: Pasteboard,
     reopen: Option<Box<dyn FnMut()>>,
@@ -191,6 +198,23 @@ pub(crate) struct MacPlatformState {
 }
 
 impl MacPlatform {
+    pub(crate) fn embedded(parent: NonNull<Object>, size: Size<Pixels>) -> Self {
+        let platform = Self::new(false);
+        platform.0.lock().embedded = Some(EmbeddedPlatform {
+            parent: Some((parent, size)),
+            surface: None,
+        });
+        platform
+    }
+
+    pub(crate) fn embedded_surface(&self) -> Option<EmbeddedSurface> {
+        self.0.lock().embedded.as_ref()?.surface.clone()
+    }
+
+    fn is_embedded(&self) -> bool {
+        self.0.lock().embedded.is_some()
+    }
+
     pub fn new(headless: bool) -> Self {
         let dispatcher = Arc::new(MacDispatcher::new());
 
@@ -212,6 +236,7 @@ impl MacPlatform {
 
         Self(Mutex::new(MacPlatformState {
             headless,
+            embedded: None,
             text_system,
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
@@ -486,6 +511,11 @@ impl Platform for MacPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
         let mut state = self.0.lock();
+        if state.embedded.is_some() {
+            drop(state);
+            on_finish_launching();
+            return;
+        }
         if state.headless {
             drop(state);
             on_finish_launching();
@@ -514,6 +544,9 @@ impl Platform for MacPlatform {
     }
 
     fn quit(&self) {
+        if self.is_embedded() {
+            return;
+        }
         // Quitting the app causes us to close windows, which invokes `Window::on_close` callbacks
         // synchronously before this method terminates. If we call `Platform::quit` while holding a
         // borrow of the app state (which most of the time we will do), we will end up
@@ -534,6 +567,9 @@ impl Platform for MacPlatform {
     }
 
     fn restart(&self, binary_path: Option<PathBuf>) {
+        if self.is_embedded() {
+            return;
+        }
         use std::os::unix::process::CommandExt as _;
 
         let app_pid = std::process::id().to_string();
@@ -575,6 +611,9 @@ impl Platform for MacPlatform {
     }
 
     fn activate(&self, ignoring_other_apps: bool) {
+        if self.is_embedded() {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             app.activateIgnoringOtherApps_(ignoring_other_apps.to_objc());
@@ -582,6 +621,9 @@ impl Platform for MacPlatform {
     }
 
     fn hide(&self) {
+        if self.is_embedded() {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             let _: () = msg_send![app, hide: nil];
@@ -589,6 +631,9 @@ impl Platform for MacPlatform {
     }
 
     fn hide_other_apps(&self) {
+        if self.is_embedded() {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             let _: () = msg_send![app, hideOtherApplications: nil];
@@ -596,6 +641,9 @@ impl Platform for MacPlatform {
     }
 
     fn unhide_other_apps(&self) {
+        if self.is_embedded() {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             let _: () = msg_send![app, unhideAllApplications: nil];
@@ -626,12 +674,23 @@ impl Platform for MacPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
+        if self.is_embedded() {
+            return self.embedded_surface()?.active_window();
+        }
         MacWindow::active_window()
     }
 
     // Returns the windows ordered front-to-back, meaning that the active
     // window is the first one in the returned vec.
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
+        if self.is_embedded() {
+            return Some(
+                self.embedded_surface()
+                    .and_then(|surface| surface.handle())
+                    .into_iter()
+                    .collect(),
+            );
+        }
         Some(MacWindow::ordered_windows())
     }
 
@@ -649,6 +708,32 @@ impl Platform for MacPlatform {
                 guard.renderer_context.clone(),
             )
         };
+
+        let embedded_parent = if let Some(embedded) = &mut self.0.lock().embedded {
+            Some(
+                embedded
+                    .parent
+                    .take()
+                    .context("embedded parent already used")?,
+            )
+        } else {
+            None
+        };
+        if let Some((parent, logical_size)) = embedded_parent {
+            let (window, surface) = MacWindow::open_embedded(
+                handle,
+                parent,
+                logical_size,
+                cursor_visible,
+                foreground_executor,
+                background_executor,
+                renderer_context,
+            )?;
+            if let Some(embedded) = &mut self.0.lock().embedded {
+                embedded.surface = Some(surface);
+            }
+            return Ok(Box::new(window));
+        }
 
         Ok(Box::new(MacWindow::open(
             handle,
@@ -930,6 +1015,9 @@ impl Platform for MacPlatform {
 
     fn on_system_wake(&self, callback: Box<dyn FnMut()>) {
         let mut state = self.0.lock();
+        if state.embedded.is_some() {
+            return;
+        }
         state.on_system_wake = Some(callback);
         if state.system_wake_observer_registered {
             return;
@@ -978,6 +1066,9 @@ impl Platform for MacPlatform {
     }
 
     fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
+        if self.is_embedded() {
+            return;
+        }
         unsafe {
             let app: id = msg_send![APP_CLASS, sharedApplication];
             let mut state = self.0.lock();
@@ -994,6 +1085,9 @@ impl Platform for MacPlatform {
     }
 
     fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap) {
+        if self.is_embedded() {
+            return;
+        }
         unsafe {
             let app: id = msg_send![APP_CLASS, sharedApplication];
             let mut state = self.0.lock();
@@ -1006,6 +1100,9 @@ impl Platform for MacPlatform {
     }
 
     fn add_recent_document(&self, path: &Path) {
+        if self.is_embedded() {
+            return;
+        }
         if let Some(path_str) = path.to_str() {
             unsafe {
                 let document_controller: id =
@@ -1030,12 +1127,21 @@ impl Platform for MacPlatform {
     /// Match cursor style to one of the styles available
     /// in macOS's [NSCursor](https://developer.apple.com/documentation/appkit/nscursor).
     fn set_cursor_style(&self, style: CursorStyle) {
+        if self.is_embedded() {
+            if let Some(surface) = self.embedded_surface() {
+                surface.set_cursor_style(style);
+            }
+            return;
+        }
         unsafe {
             set_active_window_cursor_style(style);
         }
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
+        if self.is_embedded() {
+            return;
+        }
         let cursor_visible = self.0.lock().cursor_visible.clone();
         if !cursor_visible.swap(false, Ordering::Relaxed) {
             return;

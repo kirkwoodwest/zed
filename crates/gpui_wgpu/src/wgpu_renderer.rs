@@ -410,7 +410,7 @@ impl WgpuRenderer {
                 surface_caps
                     .formats
                     .iter()
-                    .find(|format| !format.has_srgb_suffix())
+                    .find(|format| !format.is_srgb())
                     .copied()
             })
             .or_else(|| surface_caps.formats.first().copied())
@@ -1560,6 +1560,8 @@ impl WgpuRendererCore {
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                     // Native views are only composited by the Metal renderer.
+                    #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+                    PrimitiveBatch::ExternalCompositors(_) => {}
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }

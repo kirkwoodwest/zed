@@ -9,6 +9,8 @@ use crate::{
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
     bounds_tree::BoundsTree,
 };
+#[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+use crate::ExternalSlotHandle;
 use smallvec::SmallVec;
 use std::{
     collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
@@ -63,6 +65,8 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+    pub external_compositors: Vec<ExternalCompositorPrimitive>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
 }
@@ -82,6 +86,8 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+        self.external_compositors.clear();
         self.native_views.clear();
         self.animations.clear();
     }
@@ -276,6 +282,10 @@ impl Scene {
                 surface.order = order;
                 self.surfaces.push(surface);
             }
+            #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+            Primitive::ExternalCompositor(primitive) => self.external_compositors.push(
+                ExternalCompositorPrimitive { order, ..primitive },
+            ),
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
                 ..native_view
@@ -320,6 +330,8 @@ impl Scene {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
+        #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+        self.external_compositors.sort_by_key(|primitive| primitive.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -387,6 +399,10 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+            external_compositors_start: 0,
+            #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+            external_compositors_iter: self.external_compositors.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
         }
@@ -462,6 +478,8 @@ pub(crate) enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+    ExternalCompositor,
     NativeView,
 }
 
@@ -499,6 +517,8 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+    ExternalCompositor(ExternalCompositorPrimitive),
     NativeView(PaintNativeView),
 }
 
@@ -514,6 +534,8 @@ impl Primitive {
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
+            #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+            Primitive::ExternalCompositor(_) => PrimitiveKind::ExternalCompositor,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
     }
@@ -528,6 +550,8 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+            Primitive::ExternalCompositor(primitive) => &primitive.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
     }
@@ -556,6 +580,8 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+            Primitive::ExternalCompositor(primitive) => &primitive.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
     }
@@ -585,6 +611,10 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+    external_compositors_start: usize,
+    #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+    external_compositors_iter: Peekable<slice::Iter<'a, ExternalCompositorPrimitive>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
 }
@@ -622,6 +652,11 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+            (
+                self.external_compositors_iter.peek().map(|primitive| primitive.order),
+                PrimitiveKind::ExternalCompositor,
             ),
             (
                 self.native_views_iter
@@ -774,6 +809,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+            PrimitiveKind::ExternalCompositor => {
+                let start = self.external_compositors_start;
+                let mut end = start + 1;
+                self.external_compositors_iter.next();
+                while self.external_compositors_iter
+                    .next_if(|primitive| (primitive.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    end += 1;
+                }
+                self.external_compositors_start = end;
+                Some(PrimitiveBatch::ExternalCompositors(start..end))
+            }
             PrimitiveKind::NativeView => {
                 let native_views_start = self.native_views_start;
                 let mut native_views_end = native_views_start + 1;
@@ -822,6 +871,8 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+    ExternalCompositors(Range<usize>),
     NativeViews(Range<usize>),
 }
 
@@ -855,6 +906,8 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+            Self::ExternalCompositors(range) => format!("external compositors ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
     }
@@ -1471,5 +1524,22 @@ mod tests {
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+    }
+}
+
+#[derive(Clone, Debug)]
+#[expect(missing_docs)]
+#[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+pub struct ExternalCompositorPrimitive {
+    pub order: DrawOrder,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub handle: ExternalSlotHandle,
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+impl From<ExternalCompositorPrimitive> for Primitive {
+    fn from(external_compositor: ExternalCompositorPrimitive) -> Self {
+        Primitive::ExternalCompositor(external_compositor)
     }
 }

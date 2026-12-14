@@ -17,6 +17,7 @@ autobenches = false
 workspace = true
 
 [features]
+windows-external-compositor = []
 default = ["font-kit", "wayland", "x11", "windows-manifest"]
 test-support = [
     "bench_metrics?/test-support",

@@ -1085,6 +1085,13 @@ impl PlatformWindow for WindowsWindow {
         self.inner.hwnd
     }
 
+    #[cfg(feature = "d3d11")]
+    fn external_compositor_registry(
+        &self,
+    ) -> Option<Rc<RefCell<gpui::ExternalCompositorRegistry>>> {
+        self.state.renderer.borrow().external_compositor_registry()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.state.renderer.borrow().gpu_specs().log_err()
     }

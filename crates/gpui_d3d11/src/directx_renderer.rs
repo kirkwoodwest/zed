@@ -1,3 +1,6 @@
+#[cfg(feature = "external-compositor")]
+mod compositor;
+
 use std::{
     ops::Range,
     slice,
@@ -91,6 +94,8 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+    #[cfg(feature = "external-compositor")]
+    external: compositor::ExternalCompositor,
 }
 
 /// Direct3D objects
@@ -100,6 +105,8 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    #[cfg(feature = "external-compositor")]
+    external: crate::directx_devices::SharedDx12,
     device_context1: Option<ID3D11DeviceContext1>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
@@ -167,6 +174,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            ..
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -181,6 +189,8 @@ impl DirectXRendererDevices {
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            #[cfg(feature = "external-compositor")]
+            external: directx_devices.external.clone(),
             device_context1,
             dxgi_device,
             annotation,
@@ -225,6 +235,8 @@ impl D3D11Renderer {
         Ok(Self {
             hwnd,
             atlas,
+            #[cfg(feature = "external-compositor")]
+            external: compositor::ExternalCompositor::new(&devices)?,
             devices: Some(devices),
             resources: Some(resources),
             globals,
@@ -386,6 +398,8 @@ impl D3D11Renderer {
                 resources.depth_stencil_view.as_ref(),
             );
         }
+        #[cfg(feature = "external-compositor")]
+        self.external.recreate(&devices)?;
         self.devices = Some(devices);
         self.resources = Some(resources);
         self.globals = globals;
@@ -393,6 +407,14 @@ impl D3D11Renderer {
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         Ok(())
+    }
+
+    /// Returns the external compositor registry when the renderer supports it.
+    #[cfg(not(feature = "external-compositor"))]
+    pub fn external_compositor_registry(
+        &self,
+    ) -> Option<std::rc::Rc<std::cell::RefCell<gpui::ExternalCompositorRegistry>>> {
+        None
     }
 
     /// Renders and presents a scene unless drawing is paused after device recovery.
@@ -419,6 +441,32 @@ impl D3D11Renderer {
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        #[cfg(feature = "external-compositor")]
+        {
+            let devices = self.devices.as_ref().context("devices missing")?;
+            let outputs = self.external.compose(scene, devices);
+            let result = outputs.and_then(|outputs| {
+                let draw = self.render_batches(scene, background_appearance, &outputs);
+                let flush = self.external.finish(
+                    self.devices.as_ref().context("devices missing")?,
+                    outputs,
+                );
+                draw.and(flush)
+            });
+            // Composition can abort before it visits every painted slot.
+            self.external.mark_scene_processed(scene);
+            result
+        }
+        #[cfg(not(feature = "external-compositor"))]
+        self.render_batches(scene, background_appearance)
+    }
+
+    fn render_batches(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+        #[cfg(feature = "external-compositor")] outputs: &compositor::Outputs,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(
@@ -487,6 +535,13 @@ impl D3D11Renderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                #[cfg(feature = "external-compositor")]
+                PrimitiveBatch::ExternalCompositors(range) => self.external.draw(
+                    &scene.external_compositors[range],
+                    outputs,
+                    self.devices.as_ref().context("devices missing")?,
+                    &self.globals,
+                ),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -1375,6 +1430,8 @@ impl OpaqueQuadPipeline {
 
 impl Drop for D3D11Renderer {
     fn drop(&mut self) {
+        #[cfg(feature = "external-compositor")]
+        self.external.wait_until_idle().log_err();
         #[cfg(debug_assertions)]
         if let Some(devices) = &self.devices {
             report_live_objects(&devices.device).ok();
@@ -1553,11 +1610,18 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
 #[inline]
 fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    create_alpha_blend_state(device, D3D11_BLEND_SRC_ALPHA)
+}
+
+fn create_alpha_blend_state(
+    device: &ID3D11Device,
+    source: windows::Win32::Graphics::Direct3D11::D3D11_BLEND,
+) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
     desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    desc.RenderTarget[0].SrcBlend = source;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
@@ -1780,6 +1844,8 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        #[cfg(feature = "external-compositor")]
+        ExternalCompositor,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1796,6 +1862,10 @@ pub(crate) mod shader_resources {
 
     pub(crate) fn shader_bytes(module: ShaderModule, stage: ShaderStage) -> Result<&'static [u8]> {
         let bytes: &'static [u8] = match (module, stage) {
+            #[cfg(feature = "external-compositor")]
+            (ShaderModule::ExternalCompositor, ShaderStage::Vertex) => compiled_shader!("external_compositor_vs"),
+            #[cfg(feature = "external-compositor")]
+            (ShaderModule::ExternalCompositor, ShaderStage::Fragment) => compiled_shader!("external_compositor_ps"),
             (ShaderModule::Quad, ShaderStage::Vertex) => compiled_shader!("quad_vs"),
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
             (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),

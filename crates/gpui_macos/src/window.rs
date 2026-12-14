@@ -44,7 +44,8 @@ use objc2_app_kit::{
     NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
     NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
     NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
+    NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
     NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
     NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
@@ -1295,6 +1296,8 @@ impl MacWindow {
             // SAFETY: This is the live GPUIView (an NSView subclass) added to the
             // content view above, and window creation runs on the main thread.
             let tracking_view = &*native_view.cast::<NSView>();
+            // Keep the previous frame aligned with the layout origin while the window resizes.
+            tracking_view.setLayerContentsPlacement(NSViewLayerContentsPlacement::TopLeft);
 
             match kind {
                 WindowKind::Normal | WindowKind::Floating => {
@@ -2260,6 +2263,12 @@ impl PlatformWindow for MacWindow {
         this.renderer.draw(scene);
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
+    }
+
+    fn external_compositor_registry(
+        &self,
+    ) -> Option<Rc<std::cell::RefCell<gpui::ExternalCompositorRegistry>>> {
+        Some(self.0.lock().renderer.external_compositor_registry())
     }
 
     unsafe fn attach_native_view(
@@ -3700,10 +3709,14 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     if let Some(mut callback) = lock.request_frame_callback.take() {
+        // A display-link tick can consume the resize invalidation before AppKit
+        // asks for its transaction frame. Present even if layout is already clean.
+        let require_presentation = lock.native_window().inLiveResize();
         lock.renderer.set_presents_with_transaction(true);
         lock.stop_display_link();
         drop(lock);
         callback(RequestFrameOptions {
+            require_presentation,
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
             ..Default::default()

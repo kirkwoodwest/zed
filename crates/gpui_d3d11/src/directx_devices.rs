@@ -1,6 +1,15 @@
 use anyhow::{Context, Result};
+#[cfg(any(debug_assertions, not(feature = "external-compositor")))]
 use gpui_util::ResultExt;
 use itertools::Itertools;
+use windows::Win32::Graphics::{
+    Direct3D11::{ID3D11Device, ID3D11DeviceContext},
+    Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
+        IDXGIAdapter1, IDXGIFactory6,
+    },
+};
+#[cfg(not(feature = "external-compositor"))]
 use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
@@ -11,15 +20,17 @@ use windows::Win32::{
         Direct3D11::{
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
             D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
-            D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-        },
-        Dxgi::{
-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            IDXGIAdapter1, IDXGIFactory6,
+            D3D11_SDK_VERSION, D3D11CreateDevice,
         },
     },
 };
+#[cfg(not(feature = "external-compositor"))]
 use windows::core::Interface;
+
+#[cfg(feature = "external-compositor")]
+mod on12;
+#[cfg(feature = "external-compositor")]
+pub(crate) use on12::SharedDx12;
 
 pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     (0..5)
@@ -41,10 +52,21 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    #[cfg(feature = "external-compositor")]
+    pub(crate) external: on12::SharedDx12,
 }
 
 impl DirectXDevices {
     pub(crate) fn new() -> Result<Self> {
+        #[cfg(feature = "external-compositor")]
+        return on12::create_devices();
+
+        #[cfg(not(feature = "external-compositor"))]
+        Self::new_native()
+    }
+
+    #[cfg(not(feature = "external-compositor"))]
+    fn new_native() -> Result<Self> {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
@@ -102,6 +124,7 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
     unsafe { Ok(CreateDXGIFactory2(factory_flag)?) }
 }
 
+#[cfg(not(feature = "external-compositor"))]
 #[inline]
 fn get_adapter(
     dxgi_factory: &IDXGIFactory6,
@@ -139,6 +162,7 @@ fn get_adapter(
     unreachable!()
 }
 
+#[cfg(not(feature = "external-compositor"))]
 #[inline]
 fn get_device(
     adapter: &IDXGIAdapter1,

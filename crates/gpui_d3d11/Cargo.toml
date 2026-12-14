@@ -13,12 +13,15 @@ path = "src/gpui_d3d11.rs"
 doctest = false
 
 [features]
+external-compositor = ["gpui/windows-external-compositor", "dep:gpui_wgpu", "gpui_wgpu/windows-external-compositor", "dep:pollster", "windows/Win32_Graphics_Direct3D11on12", "windows/Win32_Graphics_Direct3D12"]
 test-support = ["gpui/test-support", "dep:image"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow.workspace = true
 etagere.workspace = true
 gpui.workspace = true
+gpui_wgpu = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
 gpui_util.workspace = true
 image = { workspace = true, optional = true }
 itertools.workspace = true

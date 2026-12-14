@@ -1,3 +1,4 @@
+use crate::{ExternalCompositorRegistry, ExternalSlotHandle};
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1509,6 +1510,12 @@ pub struct Window {
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    /// Monotonically incremented once per call to [`Window::draw`]. Used to order
+    /// external compositor frame-in-flight tracking (see
+    /// [`ExternalCompositorRegistry`]): elements record the frame they painted a slot
+    /// in, and the backend renderer records the frame it composited that slot in, so
+    /// the registry can tell whether a slot's texture is still needed before freeing it.
+    pub(crate) frame_counter: u64,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -2711,6 +2718,7 @@ impl Window {
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
+            frame_counter: 0,
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -3751,6 +3759,20 @@ impl Window {
         self.scale_factor
     }
 
+    /// The monotonically increasing counter of frames drawn by this window so far
+    /// (see [`Window::draw`]). Used to correlate external compositor paint and
+    /// composite calls across the render backend; see [`ExternalCompositorRegistry`].
+    pub fn frame_counter(&self) -> u64 {
+        self.frame_counter
+    }
+
+    /// This window's external compositor registry, if the platform backend supports
+    /// external composition (see [`ExternalCompositorRegistry`]). Returns `None` on
+    /// backends without support (e.g. headless/test windows).
+    pub fn external_compositor_registry(&self) -> Option<Rc<RefCell<ExternalCompositorRegistry>>> {
+        self.platform_window.external_compositor_registry()
+    }
+
     /// Overrides the display scale factor for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
@@ -4116,6 +4138,11 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        // Advance the frame counter before painting so that elements painting an
+        // external compositor primitive this frame (see `paint_external_compositor`)
+        // record the frame that is about to be drawn, not the previous one.
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -5988,6 +6015,45 @@ impl Window {
             content_mask,
             image_buffer,
         });
+    }
+
+    /// Paint an external compositor slot into the scene for the next frame at the
+    /// current z-index.
+    ///
+    /// This inserts a neutral [`ExternalCompositorPrimitive`] into the scene; no
+    /// backend-specific work happens here; the render backend resolves `handle`
+    /// against the window's [`ExternalCompositorRegistry`] and composites it at a
+    /// controlled point later in the frame, using its own backend-specific
+    /// composition trait (e.g. `gpui_wgpu::WgpuExternalCompositor`). If the window
+    /// has a registry (see [`Window::external_compositor_registry`]), this also
+    /// records that `handle`'s slot was painted in the current frame, so the
+    /// registry can enforce its frame-in-flight contract on unregister.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_external_compositor(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        handle: ExternalSlotHandle,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
+        self.next_frame
+            .scene
+            .insert_primitive(crate::ExternalCompositorPrimitive {
+                order: 0,
+                bounds: self.snap_bounds(bounds),
+                content_mask: self.snapped_content_mask(),
+                handle,
+            });
+        #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor"))))]
+        let _ = bounds;
+
+        if let Some(registry) = self.external_compositor_registry() {
+            registry
+                .borrow_mut()
+                .mark_painted(handle, self.frame_counter);
+        }
     }
 
     /// Removes an image from the sprite atlas.

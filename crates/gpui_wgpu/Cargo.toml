@@ -13,6 +13,7 @@ path = "src/gpui_wgpu.rs"
 doctest = false
 
 [features]
+windows-external-compositor = ["gpui/windows-external-compositor"]
 default = []
 bench-support = ["gpui/bench-support", "dep:image"]
 font-kit = ["dep:font-kit"]
@@ -46,6 +47,9 @@ wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl",
 
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
 wgpu = { workspace = true, default-features = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true

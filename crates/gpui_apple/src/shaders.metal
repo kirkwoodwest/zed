@@ -990,6 +990,45 @@ fragment float4 native_view_fragment(NativeViewVertexOutput input [[stage_in]]) 
   return float4(0.);
 }
 
+struct ExternalCompositorVertexOutput {
+  float4 position [[position]];
+  float2 texture_position;
+  uint alpha_premultiplied [[flat]];
+};
+
+struct ExternalCompositorFragmentInput {
+  float4 position [[position]];
+  float2 texture_position;
+  uint alpha_premultiplied [[flat]];
+};
+
+vertex ExternalCompositorVertexOutput external_compositor_vertex(
+    uint vertex_id [[vertex_id]],
+    constant ExternalCompositorBounds &instance
+    [[buffer(ExternalCompositorInputIndex_Instance)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  float2 corner = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  ClippedVertex clipped =
+      clip_to_mask(corner, instance.bounds, instance.content_mask.bounds);
+  return ExternalCompositorVertexOutput{
+      to_device_position_impl(clipped.position, viewport_size),
+      clipped.unit_vertex,
+      instance.alpha_premultiplied};
+}
+
+fragment float4 external_compositor_fragment(
+    ExternalCompositorFragmentInput input [[stage_in]],
+    texture2d<float> external_texture
+    [[texture(ExternalCompositorInputIndex_Texture)]]) {
+  constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
+  float4 color = external_texture.sample(texture_sampler, input.texture_position);
+  if (input.alpha_premultiplied == 0) {
+    color.rgb *= color.a;
+  }
+  return color;
+}
+
 float4 hsla_to_rgba(Hsla hsla) {
   float h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
   float s = hsla.s;

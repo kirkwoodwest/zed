@@ -83,9 +83,14 @@ impl D3D11Session {
         let mut graphics = self.clone();
         move || {
             let device_lost = unsafe { graphics.devices.device.GetDeviceRemovedReason() };
-            if let Err(error) = device_lost {
+            if let Err(error) = &device_lost {
                 log::error!("DirectX device lost detected: {error:?}");
-            } else if !graphics.invalidate_devices.swap(false, Ordering::Acquire) {
+            }
+            let invalidated = graphics.invalidate_devices.swap(false, Ordering::Acquire);
+            #[cfg(feature = "external-compositor")]
+            let invalidated = invalidated
+                || graphics.devices.external.wgpu.device_lost.load(Ordering::Relaxed);
+            if device_lost.is_ok() && !invalidated {
                 return Ok(());
             }
 

@@ -1,3 +1,11 @@
+#[cfg(target_os = "macos")]
+use crate::external_compositor::{ExternalComposition, MacComposeOutcome};
+#[cfg(target_os = "macos")]
+use gpui::{ExternalCompositorPrimitive, ExternalCompositorRegistry, ExternalSlotHandle};
+#[cfg(target_os = "macos")]
+use gpui_wgpu::wgpu;
+#[cfg(target_os = "macos")]
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
@@ -137,6 +145,10 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    #[cfg(target_os = "macos")]
+    external_compositor_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    #[cfg(target_os = "macos")]
+    external_composition: ExternalComposition,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
@@ -363,6 +375,17 @@ impl MetalRenderer {
             false,
         )?;
 
+        #[cfg(target_os = "macos")]
+        let external_compositor_pipeline = build_pipeline_state_with_source_blend(
+            &device,
+            &library,
+            "external_compositor",
+            "external_compositor_vertex",
+            "external_compositor_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+            MTLBlendFactor::One,
+        )?;
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
@@ -404,6 +427,10 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             native_views_pipeline_state,
+            #[cfg(target_os = "macos")]
+            external_compositor_pipeline,
+            #[cfg(target_os = "macos")]
+            external_composition: ExternalComposition::default(),
             depth_write_state,
             depth_test_state,
             depth_texture: None,
@@ -506,6 +533,19 @@ impl MetalRenderer {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
         }
+        #[cfg(target_os = "macos")]
+        {
+            let mut registry = self.external_composition.registry.borrow_mut();
+            for primitive in &scene.external_compositors {
+                registry.mark_processed(primitive.handle);
+            }
+            registry.drain_pending_removals();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn external_compositor_registry(&self) -> Rc<RefCell<ExternalCompositorRegistry>> {
+        self.external_composition.registry.clone()
     }
 
     fn render_frame(
@@ -531,6 +571,8 @@ impl MetalRenderer {
                 scene.surfaces.len(),
             )
         })?;
+        #[cfg(target_os = "macos")]
+        let external_outcomes = self.external_composition.compose(scene, &self.device);
         let mut surface_textures = Vec::new();
         let command_buffer = self.draw_primitives_to_texture(
             scene,
@@ -538,14 +580,34 @@ impl MetalRenderer {
             texture,
             viewport_size,
             &mut surface_textures,
+            #[cfg(target_os = "macos")]
+            &external_outcomes,
         )?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let atlas_frame = self.sprite_atlas.begin_frame();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
+        // The native command buffer can outlive both the window and its slot registry.
+        #[cfg(target_os = "macos")]
+        let external_views: Vec<_> = external_outcomes.into_values().filter_map(|outcome| match outcome {
+            MacComposeOutcome::Ready { view, .. } => Some(view),
+            MacComposeOutcome::Skipped => None,
+        }).collect();
+        #[cfg(not(target_os = "macos"))]
+        let external_views = ();
+        let frame_resources = Cell::new(Some((
+            writer.finish(),
+            surface_textures,
+            atlas_frame,
+            external_views,
+        )));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                if let Some((instance_buffer, _surface_textures, atlas_frame)) =
+                if let Some((
+                    instance_buffer,
+                    _surface_textures,
+                    atlas_frame,
+                    _external_views,
+                )) =
                     frame_resources.take()
                 {
                     drop(atlas_frame);
@@ -710,6 +772,8 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+        #[cfg(target_os = "macos")]
+        external_outcomes: &HashMap<ExternalSlotHandle, MacComposeOutcome>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue
@@ -818,6 +882,18 @@ impl MetalRenderer {
                         return Err(error);
                     }
                 }
+                #[cfg(target_os = "macos")]
+                PrimitiveBatch::ExternalCompositors(range) => {
+                    for primitive in &scene.external_compositors[range] {
+                        if let Some(MacComposeOutcome::Ready { view, alpha_premultiplied }) =
+                            external_outcomes.get(&primitive.handle)
+                        {
+                            self.draw_external_compositor(
+                                primitive, view, *alpha_premultiplied, &command_encoder,
+                            );
+                        }
+                    }
+                }
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
@@ -896,6 +972,42 @@ impl MetalRenderer {
                 quad_count,
                 0,
             );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn draw_external_compositor(
+        &self,
+        primitive: &ExternalCompositorPrimitive,
+        view: &wgpu::TextureView,
+        alpha_premultiplied: bool,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        // The producer submission is complete. Borrow the original Metal texture
+        // from its wgpu allocation and retain the view until Metal completes.
+        let Some(texture) = (unsafe { view.texture().as_hal::<wgpu::hal::api::Metal>() }) else {
+            log::warn!("external compositor returned a non-Metal wgpu texture on macOS");
+            return;
+        };
+        let instance = ExternalCompositorBounds {
+            bounds: primitive.bounds,
+            content_mask: primitive.content_mask,
+            alpha_premultiplied: u32::from(alpha_premultiplied),
+        };
+        encoder.setRenderPipelineState(&self.external_compositor_pipeline);
+        // SAFETY: Metal copies the live instance matching the shader ABI. The
+        // HAL guard keeps the texture alive through binding.
+        unsafe {
+            encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&instance).cast(),
+                mem::size_of_val(&instance),
+                ExternalCompositorInputIndex::Instance as usize,
+            );
+            encoder.setFragmentTexture_atIndex(
+                Some(texture.raw_handle()),
+                ExternalCompositorInputIndex::Texture as usize,
+            );
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
         }
     }
 
@@ -1366,6 +1478,22 @@ fn build_pipeline_state(
     pixel_format: MTLPixelFormat,
     blending: bool,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    build_pipeline_state_with_source_blend(
+        device, library, label, vertex_fn_name, fragment_fn_name, pixel_format, blending,
+        MTLBlendFactor::SourceAlpha,
+    )
+}
+
+fn build_pipeline_state_with_source_blend(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    pixel_format: MTLPixelFormat,
+    blending: bool,
+    source_rgb_blend_factor: MTLBlendFactor,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
         .with_context(|| format!("locating vertex function {vertex_fn_name}"))?;
@@ -1383,7 +1511,7 @@ fn build_pipeline_state(
     color_attachment.setBlendingEnabled(blending);
     color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
     color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+    color_attachment.setSourceRGBBlendFactor(source_rgb_blend_factor);
     color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
     color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
@@ -1894,4 +2022,19 @@ mod tests {
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+enum ExternalCompositorInputIndex {
+    Instance = 2,
+    Texture = 0,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ExternalCompositorBounds {
+    bounds: Bounds<ScaledPixels>,
+    content_mask: ContentMask<ScaledPixels>,
+    alpha_premultiplied: u32,
 }

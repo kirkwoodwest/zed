@@ -6,6 +6,8 @@
 //! while leaving application lifecycle, windowing, and input to each platform backend.
 
 mod dispatcher;
+#[cfg(target_os = "macos")]
+mod external_compositor;
 pub mod display_link;
 pub mod keychain;
 mod metal_atlas;

@@ -1,6 +1,6 @@
 # GPUI backdrop blur — Implementation Plan
 > **Spec**: [Backdrop blur](./backdrop-blur.spec.md)
-> **Status**: Phase 2 complete
+> **Status**: Phase 3 blocked on fork publication
 
 ## Phase Overview
 
@@ -193,7 +193,17 @@ P2-S released the frozen batch interface and Metal file to P2-M ahead of Cargo c
 - [x] No second renderer port or hand-authored CTRL patch.
 
 ## Phase 3: Replace patch delivery with an immutable fork pin
-**Status**: [ ]
+**Status**: [/]
+
+### Execution record
+
+P3-G1 /root/pin, requested gpt-6.2-sol medium for dependency migration, HANDOFF. No independent review or fix cycles until the remote prerequisite is met. F = a7f6158a4f969248693dabf9042561c13f383039 on feat/ctrl-gpui-canonical. CTRL db4c26dcb2e164f785efc5e989518aa8a80c27a3 and fork clean. Publication prohibited by mk-phase. Check availability then prepare migration in a disposable CTRL checkout only if publication is pending, keeping tracked CTRL fully operational. Generate checkpoint patch solely from B..F implementation paths. Exercise exact commit via local Git transport in staging, clearly separate from remote reachability. No remote cutover before fresh GitHub fetch succeeds.
+
+**Implementation blocked.** A fresh GitHub fetch after escalation returned `fatal: remote error: upload-pack: not our ref a7f6158a4f969248693dabf9042561c13f383039`. No push, PR, CTRL edits or migration commits. Resume when the exact F commit is reachable from kirkwoodwest/zed. Publishing the branch requires explicit authorization outside mk-phase.
+
+P3-G1 verified B..F checkpoint parity and both migration diff replay paths. Disposable local Git transport for Zed and kw-rs, original Kit digest, clean and warm preparation, rejected legacy, wrong pin, corrupted objects/index, modified and ignored sources. Locked release build resolved all 14 Zed packages in 552 nodes. Signed macOS viewport, dimming, About and live width resize passed. These results do not establish remote availability. Main also checked git apply --check of the consolidated patch against untouched CTRL.
+
+See /private/tmp/gpui-blur-P3/EVIDENCE.md. Durable replay diffs and measurement scripts copied to CTRL .worktrees/gpui-blur-migration-a7f6158a4f/. Revalidate CTRL HEAD. Use checkpoint.ctrl.diff then cutover-after-checkpoint.ctrl.diff in sequence or cutover-from-base.ctrl.diff alone for a disposable check. Repeat cold direct preparation without URL overrides and verify before retiring the tracked patch. Review the actual CTRL diff and commit only after all gates pass. Phase 4 remains pending including final A/B0/B4 comparison.
 
 **Goal**: Build CTRL from a clean fetch of F and retire the migration artifact.
 

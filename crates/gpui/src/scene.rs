@@ -50,6 +50,18 @@ struct Layer {
     has_native_view: bool,
 }
 
+impl Default for Layer {
+    fn default() -> Self {
+        Self {
+            primitives: SmallVec::new(),
+            bounds: Bounds::default(),
+            max_kind: PrimitiveKind::Shadow,
+            max_shared_kind: PrimitiveKind::NativeView,
+            has_native_view: false,
+        }
+    }
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -57,6 +69,9 @@ pub struct Scene {
     primitive_bounds: BoundsTree,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
+    segment_start_order: DrawOrder,
+    segment_max_order: DrawOrder,
+    backdrop_blurs: Vec<(DrawOrder, BackdropBlur)>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
@@ -78,6 +93,9 @@ impl Scene {
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.layers.clear();
+        self.segment_start_order = 0;
+        self.segment_max_order = 0;
+        self.backdrop_blurs.clear();
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -140,24 +158,88 @@ impl Scene {
 
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
-        self.layers.push_back(Layer {
-            primitives: SmallVec::new(),
-            bounds: Bounds::default(),
-            max_kind: PrimitiveKind::Shadow,
-            max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
-        });
+        self.layers.push_back(Layer::default());
         self.paint_operations.push(PaintOperation::StartLayer);
     }
 
     pub fn pop_layer(&mut self) {
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
-            while let Some(layer) = self.layers.pop_front() {
-                self.insert_layer(layer);
-            }
+            self.flush_layers();
         }
         self.paint_operations.push(PaintOperation::EndLayer);
+    }
+
+    fn flush_layers(&mut self) {
+        while let Some(layer) = self.layers.pop_front() {
+            self.insert_layer(layer);
+        }
+    }
+
+    fn insert_bounds(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> DrawOrder {
+        let order = self.primitive_bounds.insert(bounds, kind, max_shared_kind);
+        self.segment_max_order = self.segment_max_order.max(order);
+        self.segment_start_order + order
+    }
+
+    /// Inserts a backdrop filter between draws. Invalid or invisible filters leave no boundary.
+    pub fn insert_backdrop_blur(&mut self, mut blur: BackdropBlur) {
+        if !blur.radius.0.is_finite()
+            || blur.radius.0 <= 0.0
+            || !blur.opacity.is_finite()
+            || blur.opacity <= 0.0
+            || blur.bounds.intersect(&blur.content_mask.bounds).is_empty()
+        {
+            return;
+        }
+        blur.opacity = blur.opacity.min(1.0);
+
+        // End the current segment even inside a layer. Resume the open layers
+        // in the same nesting order without adding synthetic replay operations.
+        self.flush_layers();
+        for (index, layer) in self.layer_stack.iter_mut().enumerate() {
+            *layer = index;
+            self.layers.push_back(Layer::default());
+        }
+        self.primitive_bounds.clear();
+        self.segment_start_order += self.segment_max_order + 1;
+        self.segment_max_order = 0;
+        self.backdrop_blurs.push((self.segment_start_order, blur));
+        self.paint_operations
+            .push(PaintOperation::BackdropBlur(blur));
+    }
+
+    /// Whether this scene has an active backdrop read.
+    pub fn has_backdrop_blur(&self) -> bool {
+        !self.backdrop_blurs.is_empty()
+    }
+
+    /// Rebuilds a finished scene in ordinary draw order if it contains backdrop blur.
+    pub fn rebuild_without_backdrop_blur(&self) -> Option<Self> {
+        if !self.has_backdrop_blur() {
+            return None;
+        }
+
+        // A split can draw a nested layer before the remainder of its parent.
+        // Rebuild the layers from their original operations before uploading instances.
+        let mut scene = Self::default();
+        scene.replay_paint_operations(0..self.len(), self, false);
+        scene.finish();
+
+        // Replay uses each sprite's base pose. A present may have advanced the
+        // source scene since paint, and the two scenes can sort sprites differently.
+        for (animation, original) in scene.animations.iter().zip(&self.animations) {
+            let sprite = &mut scene.monochrome_sprites[animation.sprite_index];
+            let original_sprite = &self.monochrome_sprites[original.sprite_index];
+            sprite.transformation = original_sprite.transformation;
+            sprite.color = original_sprite.color;
+        }
+        Some(scene)
     }
 
     fn insert_layer(&mut self, layer: Layer) {
@@ -168,9 +250,7 @@ impl Scene {
             self.insert_layer_around_native_views(layer);
             return;
         }
-        let order =
-            self.primitive_bounds
-                .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
+        let order = self.insert_bounds(layer.bounds, layer.max_kind, layer.max_shared_kind);
         for index in layer.primitives.into_iter().flatten() {
             if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
                 let primitive = primitive.clone();
@@ -215,9 +295,7 @@ impl Scene {
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
-        let order = self
-            .primitive_bounds
-            .insert(bounds, max_kind, max_shared_kind);
+        let order = self.insert_bounds(bounds, max_kind, max_shared_kind);
         for primitive in primitives {
             self.push_primitive(primitive, order);
         }
@@ -248,9 +326,7 @@ impl Scene {
                 _ => layer.primitives.push(index..index + 1),
             }
         } else {
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+            let order = self.insert_bounds(clipped_bounds, kind, kind.max_shared_kind());
             self.push_primitive(primitive.clone(), order);
         }
         self.paint_operations
@@ -294,6 +370,15 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        self.replay_paint_operations(range, prev_scene, true);
+    }
+
+    fn replay_paint_operations(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        include_backdrop_blur: bool,
+    ) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => {
@@ -307,6 +392,10 @@ impl Scene {
                         self.insert_primitive(primitive.clone());
                     }
                 }
+                PaintOperation::BackdropBlur(blur) if include_backdrop_blur => {
+                    self.insert_backdrop_blur(*blur);
+                }
+                PaintOperation::BackdropBlur(_) => {}
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
             }
@@ -383,6 +472,7 @@ impl Scene {
     )]
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
         BatchIterator {
+            backdrop_blurs_iter: self.backdrop_blurs.iter().peekable(),
             shadows_start: 0,
             shadows_iter: self.shadows.iter().peekable(),
             quads_start: 0,
@@ -502,6 +592,7 @@ impl PrimitiveKind {
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    BackdropBlur(BackdropBlur),
     StartLayer,
     EndLayer,
 }
@@ -595,6 +686,7 @@ impl Primitive {
     allow(dead_code)
 )]
 struct BatchIterator<'a> {
+    backdrop_blurs_iter: Peekable<slice::Iter<'a, (DrawOrder, BackdropBlur)>>,
     shadows_start: usize,
     shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
     quads_start: usize,
@@ -669,11 +761,17 @@ impl<'a> Iterator for BatchIterator<'a> {
 
         let first = orders_and_kinds[0];
         let second = orders_and_kinds[1];
-        let (batch_kind, max_order_and_kind) = if first.0.is_some() {
-            (first.1, (second.0.unwrap_or(u32::MAX), second.1))
-        } else {
-            return None;
-        };
+        let mut max_order_and_kind = (second.0.unwrap_or(u32::MAX), second.1);
+        if let Some(&&(order, blur)) = self.backdrop_blurs_iter.peek() {
+            if first.0.is_none_or(|first_order| order < first_order) {
+                self.backdrop_blurs_iter.next();
+                return Some(PrimitiveBatch::BackdropBlur(blur));
+            }
+            // The boundary has its own order, so its kind cannot break a tie.
+            max_order_and_kind = max_order_and_kind.min((order, PrimitiveKind::Shadow));
+        }
+        first.0?;
+        let batch_kind = first.1;
 
         match batch_kind {
             PrimitiveKind::Shadow => {
@@ -853,6 +951,7 @@ impl<'a> Iterator for BatchIterator<'a> {
 )]
 #[allow(missing_docs)]
 pub enum PrimitiveBatch {
+    BackdropBlur(BackdropBlur),
     Shadows(Range<usize>),
     Quads(Range<usize>),
     Paths(Range<usize>),
@@ -880,6 +979,7 @@ impl PrimitiveBatch {
     #[expect(missing_docs)]
     pub fn label(&self) -> String {
         match self {
+            Self::BackdropBlur(_) => "backdrop blur".into(),
             Self::Shadows(range) => format!("shadows ({})", range.len()),
             Self::Quads(range) => format!("quads ({})", range.len()),
             Self::Paths(range) => format!("paths ({})", range.len()),
@@ -911,6 +1011,21 @@ impl PrimitiveBatch {
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
     }
+}
+
+/// A read of prior scene color, with geometry and filter radius in device pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct BackdropBlur {
+    /// Element shape bounds before clipping.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Ancestor clip for compositing the filtered color.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// Rounded corners of the element shape.
+    pub corner_radii: Corners<ScaledPixels>,
+    /// The blur radius in device pixels.
+    pub radius: ScaledPixels,
+    /// The fraction of the filtered color to mix into the backdrop.
+    pub opacity: f32,
 }
 
 #[derive(Default, Debug, Copy, Clone)]
@@ -1399,6 +1514,157 @@ mod tests {
     fn batch_labels(scene: &mut Scene) -> Vec<String> {
         scene.finish();
         scene.batches().map(|batch| batch.label()).collect()
+    }
+
+    fn backdrop_blur(x: f32) -> BackdropBlur {
+        BackdropBlur {
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            corner_radii: Corners::default(),
+            radius: ScaledPixels(4.0),
+            opacity: 1.0,
+        }
+    }
+
+    #[test]
+    fn backdrop_reads_split_batches_inside_one_layer() {
+        let mut scene = Scene::default();
+        scene.push_layer();
+        // Both draws touch the first blur's halo without overlapping its output.
+        scene.insert_primitive(quad(11.0));
+        scene.insert_backdrop_blur(backdrop_blur(0.0));
+        scene.insert_primitive(quad(-11.0));
+        scene.insert_backdrop_blur(backdrop_blur(5.0));
+        scene.insert_primitive(quad(5.0));
+        scene.pop_layer();
+        scene.finish();
+
+        let mut batches = scene.batches();
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Quads(range))
+            if range == (0..1) && scene.quads[range.start].bounds == square(11.0)));
+        assert!(
+            matches!(batches.next(), Some(PrimitiveBatch::BackdropBlur(blur))
+            if blur.bounds == square(0.0))
+        );
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Quads(range))
+            if range == (1..2) && scene.quads[range.start].bounds == square(-11.0)));
+        assert!(
+            matches!(batches.next(), Some(PrimitiveBatch::BackdropBlur(blur))
+            if blur.bounds == square(5.0))
+        );
+        assert!(matches!(batches.next(), Some(PrimitiveBatch::Quads(range))
+            if range == (2..3) && scene.quads[range.start].bounds == square(5.0)));
+        assert!(batches.next().is_none());
+    }
+
+    #[test]
+    fn replay_keeps_backdrop_boundary_and_resumes_open_layers() {
+        let mut previous = Scene::default();
+        previous.push_layer();
+        let start = previous.len();
+        previous.push_layer();
+        previous.insert_primitive(quad(0.0));
+        previous.insert_backdrop_blur(backdrop_blur(0.0));
+        previous.insert_primitive(quad(0.0));
+        previous.pop_layer();
+        let end = previous.len();
+        previous.pop_layer();
+        previous.finish();
+
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(underline(0.0));
+        let initial_len = scene.len();
+        scene.replay(start..end, &previous);
+        assert_eq!(scene.len() - initial_len, end - start);
+        scene.insert_primitive(underline(0.0));
+        scene.pop_layer();
+
+        assert_eq!(
+            batch_labels(&mut scene),
+            [
+                "underlines (1)",
+                "quads (1)",
+                "backdrop blur",
+                "underlines (1)",
+                "quads (1)",
+            ],
+        );
+        scene.clear();
+        assert!(!scene.has_backdrop_blur());
+        scene.insert_primitive(quad(0.0));
+        assert_eq!(batch_labels(&mut scene), ["quads (1)"]);
+    }
+
+    #[test]
+    fn fallback_preserves_nested_order_and_current_animation_after_replay() {
+        let paint = |blur| {
+            let mut scene = Scene::default();
+            let paint_sprite = |scene: &mut Scene, tile, offset| {
+                let bounds = square(0.0);
+                scene.insert_animated_sprite(
+                    MonochromeSprite {
+                        order: 0,
+                        animation: SpriteAnimationId::NONE,
+                        tile: AtlasTile {
+                            texture_id: AtlasTextureId {
+                                index: 0,
+                                kind: crate::AtlasTextureKind::Monochrome,
+                            },
+                            tile_id: crate::TileId(tile),
+                            padding: 0,
+                            bounds: Bounds::default(),
+                        },
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        color: crate::white(),
+                        transformation: TransformationMatrix::default(),
+                    },
+                    SpriteAnimation::new(
+                        TimedTransformation::new(Duration::from_secs(2)).to(
+                            crate::Transformation::default()
+                                .with_alpha(0.0)
+                                .with_translation(point(crate::px(offset), crate::px(0.0))),
+                        ),
+                        Point::default(),
+                        1.0,
+                    ),
+                );
+            };
+            scene.push_layer();
+            scene.push_layer();
+            paint_sprite(&mut scene, 0, 2.0);
+            scene.pop_layer();
+            if blur {
+                scene.insert_backdrop_blur(backdrop_blur(20.0));
+            }
+            paint_sprite(&mut scene, 1, 4.0);
+            scene.pop_layer();
+            scene.finish();
+            scene
+        };
+
+        let cached = paint(true);
+        let mut scene = Scene::default();
+        scene.replay(0..cached.len(), &cached);
+        scene.finish();
+        let mut disabled = paint(false);
+        let elapsed = Duration::from_secs(1);
+        scene.advance_animations(elapsed);
+        disabled.advance_animations(elapsed);
+        let fallback = scene
+            .rebuild_without_backdrop_blur()
+            .expect("replayed effect needs a fallback");
+        let poses = |scene: &Scene| {
+            scene
+                .monochrome_sprites
+                .iter()
+                .map(|sprite| (sprite.tile.tile_id, sprite.transformation, sprite.color))
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(poses(&scene), poses(&disabled));
+        assert_eq!(poses(&fallback), poses(&disabled));
+        assert!(disabled.rebuild_without_backdrop_blur().is_none());
     }
 
     #[test]

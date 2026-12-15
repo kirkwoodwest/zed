@@ -1381,6 +1381,8 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<wgpu::SubmissionIndex> {
+        let fallback = scene.rebuild_without_backdrop_blur();
+        let scene = fallback.as_ref().unwrap_or(scene);
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -1559,10 +1561,10 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
-                    // Native views are only composited by the Metal renderer.
                     #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
                     PrimitiveBatch::ExternalCompositors(_) => {}
-                    PrimitiveBatch::NativeViews(_) => {}
+                    // These operations are only rendered by Metal.
+                    PrimitiveBatch::BackdropBlur(_) | PrimitiveBatch::NativeViews(_) => {}
                 }
             }
             if let Some(queries) = queries {

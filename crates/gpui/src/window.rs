@@ -5295,7 +5295,7 @@ impl Window {
     /// for performance reasons.
     ///
     /// Layers painted inside `f` are drawn above this layer, including above
-    /// what `f` paints after them.
+    /// what `f` paints after them, within the same segment between backdrop reads.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_layer<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -5305,6 +5305,34 @@ impl Window {
         let result = f(self);
         self.next_frame.scene.pop_layer();
         result
+    }
+
+    pub(crate) fn paint_backdrop_blur(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        radius: Pixels,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        if bounds.is_empty() {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        // Keep even very large logical radii finite through device conversion.
+        let radius = (f64::from(radius.0) * f64::from(scale_factor)).min(f64::from(f32::MAX));
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        let opacity = self.element_opacity();
+        self.next_frame
+            .scene
+            .insert_backdrop_blur(crate::BackdropBlur {
+                bounds,
+                content_mask,
+                corner_radii: corner_radii.scale(scale_factor),
+                radius: ScaledPixels(radius as f32),
+                opacity,
+            });
     }
 
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
@@ -11020,6 +11048,260 @@ mod tests {
                 (28..48).collect::<Vec<_>>()
             );
         });
+    }
+
+    struct StyledBackdrop {
+        radius: Option<Pixels>,
+        parent_opacity: f32,
+        height: Pixels,
+        left: Pixels,
+        hidden: bool,
+        use_canvas: bool,
+    }
+
+    impl Default for StyledBackdrop {
+        fn default() -> Self {
+            Self {
+                radius: Some(px(4.)),
+                parent_opacity: 0.5,
+                height: px(8.),
+                left: px(0.),
+                hidden: false,
+                use_canvas: false,
+            }
+        }
+    }
+
+    impl Render for StyledBackdrop {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            fn style_backdrop<E: Styled + IntoElement>(element: E, backdrop: &StyledBackdrop) -> E {
+                element
+                    .w(px(20.))
+                    .h(backdrop.height)
+                    .ml(backdrop.left)
+                    .rounded(px(6.))
+                    .opacity(0.5)
+                    .bg(hsla(0., 0., 0., 0.8))
+                    .when_some(backdrop.radius, |element, radius| {
+                        element.backdrop_blur(radius)
+                    })
+                    .when(backdrop.hidden, |element| element.invisible())
+            }
+
+            div().size_full().child(
+                div()
+                    .w(px(12.))
+                    .h(px(20.))
+                    .overflow_hidden()
+                    .opacity(self.parent_opacity)
+                    .child(if self.use_canvas {
+                        style_backdrop(
+                            canvas(
+                                |_, _, _| (),
+                                |bounds, (), window, _| {
+                                    let foreground =
+                                        Bounds::new(bounds.origin, size(px(2.), px(2.)));
+                                    window
+                                        .paint_quad(crate::fill(foreground, hsla(0., 1., 0.5, 1.)));
+                                },
+                            ),
+                            self,
+                        )
+                        .shadow(vec![
+                            crate::BoxShadow::new(px(1.), px(1.), hsla(0., 0., 0., 1.))
+                                .blur_radius(px(2.)),
+                        ])
+                        .into_any_element()
+                    } else {
+                        style_backdrop(div(), self).into_any_element()
+                    }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_styled_backdrop_blur_uses_effective_opacity_and_device_geometry(
+        cx: &mut TestAppContext,
+    ) {
+        for use_canvas in [false, true] {
+            let handle = cx.add_window(move |_, _| StyledBackdrop {
+                use_canvas,
+                ..StyledBackdrop::default()
+            });
+            for scale in [1., 2.] {
+                cx.simulate_window_scale_factor_change(handle.into(), scale);
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    let scene = &window.rendered_frame.scene;
+                    let mut batches = scene.batches();
+                    let Some(crate::PrimitiveBatch::BackdropBlur(blur)) = batches.next() else {
+                        panic!("expected a backdrop blur before the element tint");
+                    };
+                    assert_eq!(blur.radius, ScaledPixels(4. * scale));
+                    assert_eq!(blur.opacity, 0.25);
+                    assert_eq!(
+                        blur.bounds,
+                        Bounds::new(point(px(0.), px(0.)), size(px(20.), px(8.))).scale(scale),
+                    );
+                    assert_eq!(
+                        blur.content_mask.bounds,
+                        Bounds::new(point(px(0.), px(0.)), size(px(12.), px(20.))).scale(scale),
+                    );
+                    assert_eq!(blur.corner_radii, Corners::all(ScaledPixels(4. * scale)));
+                    assert!(batches.any(|batch| matches!(batch, crate::PrimitiveBatch::Quads(_))));
+                    let expected_tint_alpha = if use_canvas { 0.4 } else { 0.2 };
+                    assert_eq!(scene.quads[0].background.solid.a, expected_tint_alpha);
+                })
+                .expect("draw styled backdrop");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_styled_backdrop_blur_canvas_fallback_preserves_paint(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| StyledBackdrop {
+            use_canvas: true,
+            ..StyledBackdrop::default()
+        });
+        let fallback = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window
+                    .rendered_frame
+                    .scene
+                    .rebuild_without_backdrop_blur()
+                    .expect("active Canvas backdrop should need a fallback")
+            })
+            .expect("draw Canvas backdrop");
+        handle
+            .update(cx, |view, _, cx| {
+                view.radius = None;
+                cx.notify();
+            })
+            .expect("disable the Canvas backdrop");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let disabled = &window.rendered_frame.scene;
+            assert!(!disabled.has_backdrop_blur());
+            assert!(
+                disabled
+                    .quads
+                    .iter()
+                    .any(|quad| quad.background.solid == hsla(0., 0., 0., 0.4)),
+                "Canvas tint"
+            );
+            assert!(
+                disabled
+                    .quads
+                    .iter()
+                    .any(|quad| quad.background.solid == hsla(0., 1., 0.5, 0.5)),
+                "Canvas callback paint"
+            );
+            assert!(
+                disabled
+                    .shadows
+                    .iter()
+                    .any(|shadow| shadow.color == hsla(0., 0., 0., 0.5)),
+                "Canvas drop shadow"
+            );
+
+            let quads = |scene: &crate::Scene| {
+                scene
+                    .quads
+                    .iter()
+                    .map(|quad| (quad.order, quad.bounds, quad.background))
+                    .collect::<Vec<_>>()
+            };
+            let shadows = |scene: &crate::Scene| {
+                scene
+                    .shadows
+                    .iter()
+                    .map(|shadow| (shadow.order, shadow.bounds, shadow.color))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(quads(&fallback), quads(disabled));
+            assert_eq!(shadows(&fallback), shadows(disabled));
+        })
+        .expect("draw Canvas backdrop with the effect disabled");
+    }
+
+    #[gpui::test]
+    fn test_styled_backdrop_blur_skips_invalid_and_empty_effects(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| StyledBackdrop::default());
+        for (radius, description) in [
+            (None, "unset"),
+            (Some(px(0.)), "zero radius"),
+            (Some(px(-4.)), "negative radius"),
+            (Some(px(f32::NAN)), "NaN radius"),
+            (Some(px(f32::INFINITY)), "infinite radius"),
+        ] {
+            for use_canvas in [false, true] {
+                handle
+                    .update(cx, |view, _, cx| {
+                        view.radius = radius;
+                        view.use_canvas = use_canvas;
+                        cx.notify();
+                    })
+                    .expect("update styled backdrop radius");
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    let scene = &window.rendered_frame.scene;
+                    assert!(!scene.has_backdrop_blur(), "{description}");
+                    let expected_alpha = if use_canvas { 0.4 } else { 0.2 };
+                    assert_eq!(
+                        scene.quads[0].background.solid.a, expected_alpha,
+                        "{description}"
+                    );
+                })
+                .expect("draw styled backdrop with inactive radius");
+            }
+        }
+
+        for (view, description) in [
+            (
+                StyledBackdrop {
+                    parent_opacity: 0.,
+                    ..StyledBackdrop::default()
+                },
+                "zero inherited opacity",
+            ),
+            (
+                StyledBackdrop {
+                    height: px(0.),
+                    ..StyledBackdrop::default()
+                },
+                "empty bounds",
+            ),
+            (
+                StyledBackdrop {
+                    left: px(12.),
+                    ..StyledBackdrop::default()
+                },
+                "empty ancestor intersection",
+            ),
+            (
+                StyledBackdrop {
+                    hidden: true,
+                    ..StyledBackdrop::default()
+                },
+                "hidden element",
+            ),
+        ] {
+            handle
+                .update(cx, |backdrop, _, cx| {
+                    *backdrop = view;
+                    cx.notify();
+                })
+                .expect("update styled backdrop geometry or visibility");
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(
+                    !window.rendered_frame.scene.has_backdrop_blur(),
+                    "{description}"
+                );
+            })
+            .expect("draw invisible or empty styled backdrop");
+        }
     }
 
     #[gpui::test]

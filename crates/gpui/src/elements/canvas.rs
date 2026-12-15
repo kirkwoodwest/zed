@@ -74,7 +74,9 @@ impl<T: 'static> Element for Canvas<T> {
         cx: &mut App,
     ) {
         let prepaint = prepaint.take().unwrap();
-        style.paint(bounds, window, cx, |window, cx| {
+        // Canvas ordinarily paints with inherited opacity. Include its local opacity
+        // only when recording the backdrop read.
+        style.paint_with_backdrop_opacity(bounds, style.opacity, window, cx, |window, cx| {
             (self.paint.take().unwrap())(bounds, prepaint, window, cx)
         });
     }

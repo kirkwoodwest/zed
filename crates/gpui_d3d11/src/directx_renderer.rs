@@ -442,6 +442,8 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
+        let fallback = scene.rebuild_without_backdrop_blur();
+        let scene = fallback.as_ref().unwrap_or(scene);
         #[cfg(feature = "external-compositor")]
         {
             let devices = self.devices.as_ref().context("devices missing")?;
@@ -543,7 +545,7 @@ impl D3D11Renderer {
                     &self.globals,
                 ),
                 // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
+                PrimitiveBatch::BackdropBlur(_) | PrimitiveBatch::NativeViews(_) => Ok(()),
             }
             .with_context(|| {
                 format!(

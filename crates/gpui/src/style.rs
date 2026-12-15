@@ -278,6 +278,9 @@ pub struct Style {
     /// The fill color of this element
     pub background: Option<Fill>,
 
+    /// The radius in logical pixels for filtering the backdrop under this element.
+    pub backdrop_blur: Option<Pixels>,
+
     /// The border color of this element
     pub border_color: Option<Hsla>,
 
@@ -692,6 +695,31 @@ impl Style {
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
+        self.paint_with_backdrop_opacity(bounds, None, window, cx, continuation);
+    }
+
+    pub(crate) fn paint_with_backdrop_opacity(
+        &self,
+        bounds: Bounds<Pixels>,
+        local_backdrop_opacity: Option<f32>,
+        window: &mut Window,
+        cx: &mut App,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
+        let rem_size = window.rem_size();
+        let corner_radii = self
+            .corner_radii
+            .to_pixels(rem_size)
+            .clamp_radii_for_quad_size(bounds.size);
+
+        if let Some(radius) = self.backdrop_blur.filter(|radius| {
+            self.visibility == Visibility::Visible && radius.0.is_finite() && radius.0 > 0.0
+        }) {
+            window.with_element_opacity(local_backdrop_opacity, |window| {
+                window.paint_backdrop_blur(bounds, corner_radii, radius);
+            });
+        }
+
         #[cfg(debug_assertions)]
         if self.debug_below {
             cx.set_global(DebugBelow)
@@ -701,12 +729,6 @@ impl Style {
         if self.debug || cx.has_global::<DebugBelow>() {
             window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
         }
-
-        let rem_size = window.rem_size();
-        let corner_radii = self
-            .corner_radii
-            .to_pixels(rem_size)
-            .clamp_radii_for_quad_size(bounds.size);
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
@@ -802,6 +824,7 @@ impl Default for Style {
             flex_shrink: 1.0,
             flex_basis: Length::Auto,
             background: None,
+            backdrop_blur: None,
             border_color: None,
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),

@@ -1,6 +1,6 @@
 # GPUI backdrop blur — Implementation Plan
 > **Spec**: [Backdrop blur](./backdrop-blur.spec.md)
-> **Status**: Phase 1 complete
+> **Status**: Phase 2 complete
 
 ## Phase Overview
 
@@ -124,16 +124,39 @@ CTRL db4c26dcb2e164f785efc5e989518aa8a80c27a3 and planning fork 6593653795a163f9
 - [x] Baseline A remains reproducible for paired timing.
 
 ## Phase 2: Rendering barrier in the canonical fork
-**Status**: [ ]
+**Status**: [x]
+
+### Execution record
+
+Final review /root/p2_review2 PASS_WITH_NOTES after two ordinary fix cycles. No recovery. All workers and reviewers requested gpt-6.2-sol medium for implementation, native checks or independent review. No fallback. No CTRL tracked edits.
+
+- P2-S /root/barrier and P2-M /root/metal implemented styled paint, replay, ordered batches, shader and texture lifecycle. Runtime shaders used because the offline Metal compiler is unavailable. P2-V /root/probe observed sharp foreground, softened viewport and native text, six resizes returning to 69 MB graphics and idle cessation. See /private/tmp/gpui-blur-P2V/EVIDENCE.md.
+- /root/fallback and /root/paint_checks covered nested order, sprite replay, forced preflight failure, held pending GPU submissions and scale. Seven scene tests and gpui_wgpu check passed. P2-FV /root/probe_fixed linked active seven and inactive one encoder to GPU intervals in Instruments Metal System Trace. No errors. See /private/tmp/gpui-blur-F1 and /private/tmp/gpui-blur-P2FV/EVIDENCE.md.
+- /root/canvas and /root/encoding fixed ordinary Canvas paint and late retry without resubmitting producers. cargo +1.100.0 test --locked --offline -p gpui -p gpui_apple --features gpui_apple/runtime_shaders --lib backdrop_blur passed three styled and six Metal tests with validation. See /private/tmp/gpui-blur-E2/backdrop-blur-retry.log. Existing unrelated rustfmt differences excluded.
+- /root/final_probe verified the signed developer release with a disposable 4px dashboard, focus restoration, active resize and teardown. Source diff 96fda15251ae9563d7177b3c2d9b4668850dd1ebf80a1e8172cdd9c59a0c7fce, logs /private/tmp/gpui-blur-RV/EVIDENCE.md. Successful encoder sequence unchanged from P2-FV. Live display was 2× only, styled tests cover 1× and 2×. Foreign targets and live display changes unverified. Timing comparison belongs to P4.
+
+Canonical plan owner now .worktrees/zed-canonical, clean C = 1db86678ce5a07b5be8f3abf613f52d5d4725af8 (import 5dacb58966, planning transfer fe0531a). CTRL still clean db4c26d. Phase 2 starts from C. Sequential Sol medium workers split the substantial domains at the ordered batch interface. P2-S owns T1–2 (listed gpui core, wgpu and d3d11 files plus temporary exhaustive Metal arm and scene tests). P2-M owns T3–4 and Metal tests in T5 after P2-S, all listed gpui_apple paths plus fork-changes.md. P2-V owns T5 combined verification and disposable Editor probe after P2-M. Serialize Cargo and app staging. No second implementation.
+
+Cycle 1 /root/p2_review1 Sol medium FAIL after nested fallback, scale and lifetime repairs passed. Repeated fallback contract spans paint, ordering, preflight and encoding. Cycle 2 P2-C (Canvas, Style, Window and tests) preserves ordinary paint opacity on every path, scoping local Canvas opacity to the read. P2-E (Metal renderer and scene if needed) must discard unsubmitted failed encoding, resume from ordinary order without duplicate producer effects and cover late encoder failure. WGPU and D3D already rebuild before upload. Independent writes, serialized Cargo, then P2-RV verifies integrated code. All Sol medium. Recovery unused.
+
+
+Review /root/p2_review Sol medium FAIL. Ordinary fix cycle 1. P2-F1 owns scene.rs, gpui_apple/src/metal_renderer.rs, gpui_wgpu/src/wgpu_renderer.rs and gpui_d3d11/src/directx_renderer.rs under crates (scene at crates/gpui/src/scene.rs), plus fork-changes.md. Preserve ordinary ordering for nested overlapping layers if effects are unavailable, before instance upload. Verify disabled equality, pending resize replacement and teardown. P2-F2 owns styled paint evidence in crates/gpui/src/window.rs, elements/div.rs and elements/canvas.rs, including logical scale, inherited opacity and empty effects. Parallel edits with shared interface frozen, serialize Cargo. P2-FV integrated native verification follows both. Sol medium. No recovery used.
+
+
+P2-S also owns crates/gpui/src/elements/canvas.rs. Canvas calls Style::paint without the opacity scope Div supplies. Honor local opacity once for opted-in blur without changing existing no-effect scenes.
+
+P2-S released the frozen batch interface and Metal file to P2-M ahead of Cargo completion. Overlap Metal editing only with core verification. No concurrent writes to shared paths.
+
+
 
 **Goal**: Deliver blur once on C and prove ordered native composition.
 
 ### Tasks
-- [ ] P2-T1: Extend Styled and Style with optional backdrop_blur(px(...)). In Style paint use clamped radii and window opacity, mask and scale once before own shadows, fill or children. Skip missing, nonpositive, nonfinite, invisible and empty effects. Bound device math.
-- [ ] P2-T2: Split the scene at every backdrop read. Sort and batch only within segments. Preserve layer nesting, range indices, cache replay and clear. Test two barriers in one layer, a neighboring draw in the kernel halo and replay. Unsupported backends consume the boundary without dropping ordinary draws.
-- [ ] P2-T3: Use painter order for active Metal frames. Bypass both global opaque prepass and ordinary shader exclusion for these frames. Preserve instance offsets, path tiles, depth, external outcomes and native views. Store, end encoding, snapshot prior color, filter and resume with Load and restored state. Probe actual texture usage on drawable and offscreen targets, using sampleable intermediates as needed.
-- [ ] P2-T4: Downsample and filter in separate horizontal and vertical GPU targets. Include halo, clamp at window edges and mix premultiplied color once under the rounded clip. Acquire fallible scratch resources before disrupting ordinary drawing. Reuse by extent and format, retire after in-flight use and release on teardown. Inject a failure and verify fallback and retry without an idle loop.
-- [ ] P2-T5: Extend existing scene and Metal tests with patterned content, text, overlapping effects and later opaque rectangles. Verify external texture integration in the staged Editor using the P4 backdrop styling as a disposable probe. Record F and GPU capture. Keep consumer edits out of this commit.
+- [x] P2-T1: Extend Styled and Style with optional backdrop_blur(px(...)). In Style paint use clamped radii and window opacity, mask and scale once before own shadows, fill or children. Skip missing, nonpositive, nonfinite, invisible and empty effects. Bound device math.
+- [x] P2-T2: Split the scene at every backdrop read. Sort and batch only within segments. Preserve layer nesting, range indices, cache replay and clear. Test two barriers in one layer, a neighboring draw in the kernel halo and replay. Unsupported backends consume the boundary without dropping ordinary draws.
+- [x] P2-T3: Use painter order for active Metal frames. Bypass both global opaque prepass and ordinary shader exclusion for these frames. Preserve instance offsets, path tiles, depth, external outcomes and native views. Store, end encoding, snapshot prior color, filter and resume with Load and restored state. Probe actual texture usage on drawable and offscreen targets, using sampleable intermediates as needed.
+- [x] P2-T4: Downsample and filter in separate horizontal and vertical GPU targets. Include halo, clamp at window edges and mix premultiplied color once under the rounded clip. Acquire fallible scratch resources before disrupting ordinary drawing. Reuse by extent and format, retire after in-flight use and release on teardown. Inject a failure and verify fallback and retry without an idle loop.
+- [x] P2-T5: Extend existing scene and Metal tests with patterned content, text, overlapping effects and later opaque rectangles. Verify external texture integration in the staged Editor using the P4 backdrop styling as a disposable probe. Record F and GPU capture. Keep consumer edits out of this commit.
 
 ### Files
 | Operation | File | Change |
@@ -166,8 +189,8 @@ CTRL db4c26dcb2e164f785efc5e989518aa8a80c27a3 and planning fork 6593653795a163f9
 **Shared resources**: Serialize shader builds, native probes and GPU captures. Use the integrated fork output directly for probes.
 
 ### Success Criteria
-- [ ] F descends from C with correct current-frame barriers and failure handling.
-- [ ] No second renderer port or hand-authored CTRL patch.
+- [x] F descends from C with correct current-frame barriers and failure handling.
+- [x] No second renderer port or hand-authored CTRL patch.
 
 ## Phase 3: Replace patch delivery with an immutable fork pin
 **Status**: [ ]

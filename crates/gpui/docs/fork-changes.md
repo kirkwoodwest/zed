@@ -28,6 +28,20 @@ patch with SHA-256 `c8a00f7ac585c5b44275038f030b59673c34dbdf2f468cdf2e3ff620e783
   still resolves `naga` from `40f4aac8`. The WGPU runtime uses crates.io `naga`
   30.0.2.
 
+## Backdrop blur
+
+- `Styled::backdrop_blur` captures previously painted window content, including
+  earlier external textures. The scene splits its sort and replay order at
+  each blur operation, so later content stays crisp.
+- On macOS, Metal draws active blur frames in painter order. At each barrier it
+  snapshots the clipped region and filter halo on the GPU, filters premultiplied
+  color in separate textures, then resumes the scene pass. It mixes the result
+  with the snapshot using the rounded clip and effective opacity. Framebuffer-only
+  drawables receive the composed scene from a sampleable intermediate.
+- Ordinary frames retain the opaque depth prepass and render straight to their
+  target. If blur is unavailable, the renderer restores ordinary nested layer
+  order before uploading instances, including the current pose of animated sprites.
+
 ## Upstream upgrades
 
 1. Merge the intended revision from `zed-industries/zed` into the fork. Review

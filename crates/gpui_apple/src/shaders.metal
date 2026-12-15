@@ -76,14 +76,12 @@ bool is_opaque_rectangle(Quad quad) {
          !has_border(quad.border_widths);
 }
 
-vertex QuadFragmentInput quad_vertex(
-    uint vertex_id [[vertex_id]], uint quad_id [[instance_id]],
-    constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
-    constant Size_DevicePixels *viewport_size
-    [[buffer(GlobalInputIndex_ViewportSize)]],
-    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
+QuadFragmentInput quad_vertex_impl(
+    uint vertex_id, uint quad_id, constant Quad *quads,
+    constant Size_DevicePixels *viewport_size, float depth_scale,
+    bool skip_opaque) {
   Quad quad = quads[quad_id];
-  if (is_opaque_rectangle(quad)) {
+  if (skip_opaque && is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
     culled.position = CULLED_POSITION;
     return culled;
@@ -94,7 +92,9 @@ vertex QuadFragmentInput quad_vertex(
       clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
-  device_position.z = quad_depth(quad_id, *depth_scale);
+  if (skip_opaque) {
+    device_position.z = quad_depth(quad_id, depth_scale);
+  }
   float4 border_color = hsla_to_rgba(quad.border_color);
   bool simple = !is_shaped(quad) && quad.background.tag == 0u;
   PreparedBackground background = prepare_background(quad.background);
@@ -104,6 +104,23 @@ vertex QuadFragmentInput quad_vertex(
       device_position,
       border_color,
       background};
+}
+
+vertex QuadFragmentInput quad_vertex(
+    uint vertex_id [[vertex_id]], uint quad_id [[instance_id]],
+    constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
+    constant Size_DevicePixels *viewport_size
+        [[buffer(GlobalInputIndex_ViewportSize)]],
+    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
+  return quad_vertex_impl(vertex_id, quad_id, quads, viewport_size, *depth_scale, true);
+}
+
+vertex QuadFragmentInput ordered_quad_vertex(
+    uint vertex_id [[vertex_id]], uint quad_id [[instance_id]],
+    constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
+    constant Size_DevicePixels *viewport_size
+        [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  return quad_vertex_impl(vertex_id, quad_id, quads, viewport_size, 0., false);
 }
 
 fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
@@ -917,6 +934,82 @@ fragment float4 path_tile_fragment(
   float4 color = background_color(input.background, paint.color,
                                   paint.bounds, input.position.xy);
   return float4(color.rgb, color.a * coverage);
+}
+
+vertex float4 backdrop_pass_vertex(uint vertex_id [[vertex_id]]) {
+  float2 corner = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  return float4(corner * float2(2., -2.) + float2(-1., 1.), 0., 1.);
+}
+
+float4 sample_backdrop(texture2d<float> source, float2 position, float2 extent) {
+  constexpr sampler linear_pixels(coord::pixel, address::clamp_to_edge, filter::linear);
+  // Each effect can occupy just part of the cached texture.
+  return source.sample(linear_pixels, clamp(position, float2(0.5), extent - 0.5));
+}
+
+fragment float4 backdrop_downsample(
+    float4 position [[position]],
+    texture2d<float> source [[texture(BackdropInputIndex_Source)]],
+    constant BackdropRegion &region [[buffer(BackdropInputIndex_Region)]]) {
+  float2 extent = float2(region.source_extent[0], region.source_extent[1]);
+  // A linear sample centered between four texels gives the box average.
+  return sample_backdrop(source, position.xy * region.downsample_factor, extent);
+}
+
+fragment float4 backdrop_gaussian(
+    float4 position [[position]],
+    texture2d<float> source [[texture(BackdropInputIndex_Source)]],
+    constant BackdropRegion &region [[buffer(BackdropInputIndex_Region)]],
+    constant uint &axis [[buffer(BackdropInputIndex_Axis)]]) {
+  float2 extent = float2(region.filter_extent[0], region.filter_extent[1]);
+  float2 step = (axis == 0 ? float2(1., 0.) : float2(0., 1.)) * region.tap_stride;
+  // Pair adjacent Gaussian taps using linear sampling. The weights sum to
+  // one so flat premultiplied color, including opaque alpha, stays flat.
+  constexpr float near_weight = 0.320621f;
+  constexpr float far_weight = 0.054177f;
+  float2 near_offset = step * 1.357567f;
+  float2 far_offset = step * 3.203075f;
+  float4 color = source.read(uint2(position.xy)) * (1. - 2. * (near_weight + far_weight));
+  color += near_weight * (sample_backdrop(source, position.xy - near_offset, extent) +
+                          sample_backdrop(source, position.xy + near_offset, extent));
+  color += far_weight * (sample_backdrop(source, position.xy - far_offset, extent) +
+                         sample_backdrop(source, position.xy + far_offset, extent));
+  return color;
+}
+
+vertex float4 backdrop_composite_vertex(
+    uint vertex_id [[vertex_id]],
+    constant Size_DevicePixels *viewport_size
+        [[buffer(GlobalInputIndex_ViewportSize)]],
+    constant BackdropComposite &effect [[buffer(BackdropInputIndex_Composite)]]) {
+  float2 corner = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  ClippedVertex clipped = clip_to_mask(corner, effect.bounds, effect.content_mask.bounds);
+  return to_device_position_impl(clipped.position, viewport_size);
+}
+
+fragment float4 backdrop_composite_fragment(
+    float4 position [[position]],
+    texture2d<float> original [[texture(BackdropInputIndex_Source)]],
+    texture2d<float> filtered [[texture(BackdropInputIndex_Filtered)]],
+    constant BackdropComposite &effect [[buffer(BackdropInputIndex_Composite)]]) {
+  float2 origin = float2(effect.region.origin[0], effect.region.origin[1]);
+  float2 extent = float2(effect.region.filter_extent[0], effect.region.filter_extent[1]);
+  float2 local = position.xy - origin;
+  float4 before = original.read(uint2(local));
+  float4 after = sample_backdrop(filtered, local / effect.region.downsample_factor, extent);
+  float coverage = 1.;
+  if (has_rounded_corners(effect.corner_radii)) {
+    coverage = 1. - smoothstep(-0.5, 0.5, quad_sdf(position.xy, effect.bounds, effect.corner_radii));
+  }
+  // Both colors are premultiplied. Over blending would count the original
+  // alpha again, especially at transparent edges and native view punches.
+  return mix(before, after, coverage * effect.opacity);
+}
+
+fragment float4 backdrop_present(
+    float4 position [[position]],
+    texture2d<float> source [[texture(BackdropInputIndex_Source)]]) {
+  return source.read(uint2(position.xy));
 }
 
 struct SurfaceVertexOutput {

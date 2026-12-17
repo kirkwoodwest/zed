@@ -3,8 +3,6 @@ use crate::external_compositor::{ExternalComposition, MacComposeOutcome};
 #[cfg(target_os = "macos")]
 use gpui::{ExternalCompositorPrimitive, ExternalCompositorRegistry, ExternalSlotHandle};
 #[cfg(target_os = "macos")]
-use gpui_wgpu::wgpu;
-#[cfg(target_os = "macos")]
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
@@ -13,6 +11,8 @@ use gpui::{
     AtlasTextureId, BackdropBlur, Bounds, ContentMask, Corners, DevicePixels, PaintSurface,
     PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
+#[cfg(target_os = "macos")]
+use gpui_wgpu::{ExternalFrameFeedback, wgpu};
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
@@ -960,11 +960,18 @@ impl MetalRenderer {
                 #[cfg(target_os = "macos")]
                 PrimitiveBatch::ExternalCompositors(range) => {
                     for primitive in &scene.external_compositors[range] {
-                        if let Some(MacComposeOutcome::Ready { view, alpha_premultiplied }) =
-                            external_outcomes.get(&primitive.handle)
+                        if let Some(MacComposeOutcome::Ready {
+                            view,
+                            feedback,
+                            alpha_premultiplied,
+                        }) = external_outcomes.get(&primitive.handle)
                         {
                             self.draw_external_compositor(
-                                primitive, view, *alpha_premultiplied, &command_encoder,
+                                primitive,
+                                view,
+                                *alpha_premultiplied,
+                                feedback.as_ref(),
+                                &command_encoder,
                             );
                         }
                     }
@@ -1064,6 +1071,7 @@ impl MetalRenderer {
         primitive: &ExternalCompositorPrimitive,
         view: &wgpu::TextureView,
         alpha_premultiplied: bool,
+        feedback: Option<&ExternalFrameFeedback>,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
         // The producer submission is complete. Borrow the original Metal texture
@@ -1091,6 +1099,11 @@ impl MetalRenderer {
                 ExternalCompositorInputIndex::Texture as usize,
             );
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+        }
+        // Feedback can destroy wgpu resources and needs the HAL guard released.
+        drop(texture);
+        if let Some(feedback) = feedback {
+            feedback.accept();
         }
     }
 

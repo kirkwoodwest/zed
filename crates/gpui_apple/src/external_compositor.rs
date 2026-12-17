@@ -1,6 +1,6 @@
 use gpui::{AlphaMode, ExternalCompositorRegistry, ExternalSlotHandle, Scene};
 use gpui_wgpu::{
-    ExternalComposeOutput, ExternalWgpuContext, WgpuCompositorBackendCtx,
+    ExternalComposeOutput, ExternalFrameFeedback, ExternalWgpuContext, WgpuCompositorBackendCtx,
     WgpuExternalCompositor, wgpu,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -31,6 +31,7 @@ impl Default for ExternalComposition {
 pub(super) enum MacComposeOutcome {
     Ready {
         view: Arc<wgpu::TextureView>,
+        feedback: Option<ExternalFrameFeedback>,
         alpha_premultiplied: bool,
     },
     Skipped,
@@ -154,21 +155,23 @@ impl ExternalComposition {
         let result = compositor.compose(handle, &mut ctx);
         registry.borrow_mut().put_back_compositor(handle, boxed);
 
-        let outcome = match result {
-            ExternalComposeOutput::Ready { view } => {
-                let alpha_premultiplied = slot_descriptor.alpha_mode == AlphaMode::PreMultiplied;
-                MacComposeOutcome::Ready {
-                    view,
-                    alpha_premultiplied,
-                }
-            }
-            ExternalComposeOutput::NotReady => MacComposeOutcome::Skipped,
+        let (view, feedback) = match result {
+            ExternalComposeOutput::Ready { view } => (view, None),
+            ExternalComposeOutput::ReadyWithFeedback { view, feedback } => (view, Some(feedback)),
+            ExternalComposeOutput::NotReady => return (MacComposeOutcome::Skipped, true),
             ExternalComposeOutput::ContextLost => {
                 self.invalidate_external_wgpu_context(registry);
-                MacComposeOutcome::Skipped
+                return (MacComposeOutcome::Skipped, true);
             }
         };
-        (outcome, true)
+        (
+            MacComposeOutcome::Ready {
+                view,
+                feedback,
+                alpha_premultiplied: slot_descriptor.alpha_mode == AlphaMode::PreMultiplied,
+            },
+            true,
+        )
     }
 
     fn invalidate_external_wgpu_context(

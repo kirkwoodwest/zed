@@ -8,7 +8,10 @@ use gpui::{
     AlphaMode, Bounds, ContentMask, ExternalCompositorPrimitive, ExternalCompositorRegistry,
     ExternalSlotFormat, ExternalSlotHandle, ScaledPixels,
 };
-use gpui_wgpu::{ExternalComposeOutput, WgpuCompositorBackendCtx, WgpuExternalCompositor, wgpu};
+use gpui_wgpu::{
+    ExternalComposeOutput, ExternalFrameFeedback, WgpuCompositorBackendCtx, WgpuExternalCompositor,
+    wgpu,
+};
 use windows::Win32::{
     Foundation::HANDLE,
     Graphics::{
@@ -38,6 +41,7 @@ pub(super) type Outputs = HashMap<ExternalSlotHandle, Option<WrappedOutput>>;
 
 pub(super) struct WrappedOutput {
     source: std::sync::Arc<wgpu::TextureView>,
+    feedback: Option<ExternalFrameFeedback>,
     resource: [Option<ID3D11Resource>; 1],
     view: Option<ID3D11ShaderResourceView>,
     premultiplied: bool,
@@ -140,12 +144,15 @@ impl ExternalCompositor {
         );
         self.frame_index = self.frame_index.wrapping_add(1);
         let generation = self.registry.borrow().current_context_generation();
+        // Feedback can destroy a producer's target. On early return, drop the
+        // encoder before rejecting either wrapped or unwrapped frames.
+        let mut rejected_feedback = Vec::new();
+        let mut outputs = HashMap::new();
         let mut encoder = context
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("GPUI Windows external compositor"),
             });
-        let mut outputs = HashMap::new();
         for primitive in &scene.external_compositors {
             let handle = primitive.handle;
             let std::collections::hash_map::Entry::Vacant(entry) = outputs.entry(handle) else {
@@ -177,20 +184,28 @@ impl ExternalCompositor {
                     self.registry
                         .borrow_mut()
                         .put_back_compositor(handle, compositor);
-                    match output {
-                        Some(ExternalComposeOutput::Ready { view }) => {
-                            match WrappedOutput::new(devices, view, &descriptor) {
-                                Ok(texture) => ready = Some(texture),
-                                Err(error) => {
-                                    log::warn!("Cannot wrap compositor slot {handle:?}: {error:#}")
-                                }
-                            }
+                    let frame = match output {
+                        Some(ExternalComposeOutput::Ready { view }) => Some((view, None)),
+                        Some(ExternalComposeOutput::ReadyWithFeedback { view, feedback }) => {
+                            Some((view, Some(feedback)))
                         }
                         Some(ExternalComposeOutput::ContextLost) => {
                             context.device_lost.store(true, Ordering::Relaxed);
                             anyhow::bail!("External compositor reported device loss");
                         }
-                        Some(ExternalComposeOutput::NotReady) | None => {}
+                        Some(ExternalComposeOutput::NotReady) | None => None,
+                    };
+                    if let Some((view, feedback)) = frame {
+                        match WrappedOutput::new(devices, view, &descriptor) {
+                            Ok(mut texture) => {
+                                texture.feedback = feedback;
+                                ready = Some(texture);
+                            }
+                            Err(error) => {
+                                rejected_feedback.extend(feedback);
+                                log::warn!("Cannot wrap compositor slot {handle:?}: {error:#}")
+                            }
+                        }
                     }
                 }
             }
@@ -210,6 +225,7 @@ impl ExternalCompositor {
                 }),
         );
         context.queue.submit([encoder.finish()]);
+        drop(rejected_feedback);
         Ok(outputs)
     }
 
@@ -258,6 +274,9 @@ impl ExternalCompositor {
                     .ReleaseWrappedResources(&output.resource)
             };
             draw?;
+            if let Some(feedback) = &output.feedback {
+                feedback.accept();
+            }
         }
         Ok(())
     }
@@ -265,8 +284,13 @@ impl ExternalCompositor {
     pub(super) fn finish(
         &mut self,
         devices: &DirectXRendererDevices,
-        outputs: Outputs,
+        mut outputs: Outputs,
     ) -> Result<()> {
+        // A failed draw may leave callbacks pending. Resolve them while this
+        // frame is on the renderer thread, before queuing its texture resources.
+        for output in outputs.values_mut().flatten() {
+            drop(output.feedback.take());
+        }
         if outputs.values().any(Option::is_some) {
             // Flush the 11On12 releases onto the shared queue before signaling.
             // Keep both the wgpu allocation and D3D11 wrapper until sampling ends.
@@ -375,9 +399,11 @@ impl WrappedOutput {
                 .device
                 .CreateShaderResourceView(&resource, None, Some(&mut view))?
         };
+        anyhow::ensure!(view.is_some(), "Missing wrapped D3D11 shader resource view");
         drop(hal);
         Ok(Self {
             source,
+            feedback: None,
             resource: [Some(resource)],
             view,
             premultiplied: descriptor.alpha_mode == AlphaMode::PreMultiplied,

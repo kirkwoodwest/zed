@@ -1,15 +1,23 @@
 use gpui::{
     ExternalCompositorError, ExternalCompositorRegistry, ExternalSlotDescriptor, ExternalSlotHandle,
 };
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use parking_lot::Mutex;
+use std::{cell::RefCell, fmt, rc::Rc, sync::Arc};
 
 /// Outcome of a single [`WgpuExternalCompositor::compose`] call.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum ExternalComposeOutput {
     /// A frame is ready this call and should be drawn into the slot's bounds.
     Ready {
         /// The view containing this frame's composited content.
         view: Arc<wgpu::TextureView>,
+    },
+    /// A frame with a callback for the backend's sampling decision.
+    ReadyWithFeedback {
+        /// The view containing this frame's composited content.
+        view: Arc<wgpu::TextureView>,
+        /// The callback for this produced frame.
+        feedback: ExternalFrameFeedback,
     },
     /// No frame is ready yet; the backend draws the slot's fallback color (if any)
     /// instead.
@@ -17,6 +25,68 @@ pub enum ExternalComposeOutput {
     /// The graphics context was lost. The caller should invalidate the slot and
     /// schedule device recovery.
     ContextLost,
+}
+
+impl ExternalComposeOutput {
+    /// Returns a frame and registers a one-shot callback for its sampling outcome.
+    ///
+    /// The backend invokes the callback on the renderer thread. Signal a waiting
+    /// task from the callback to schedule application updates.
+    pub fn ready_with_feedback(
+        view: Arc<wgpu::TextureView>,
+        callback: impl FnOnce(ExternalFrameOutcome) + Send + 'static,
+    ) -> Self {
+        Self::ReadyWithFeedback {
+            view,
+            feedback: ExternalFrameFeedback::new(callback),
+        }
+    }
+}
+
+/// The backend's decision about a single produced frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalFrameOutcome {
+    /// The backend acquired and encoded the texture for sampling. Submission,
+    /// GPU completion and presentation may follow separately.
+    Accepted,
+    /// The backend did not encode the texture for sampling.
+    Rejected,
+}
+
+/// A one-shot sampling callback owned by a single compose output.
+/// Dropping it before acceptance reports rejection.
+pub struct ExternalFrameFeedback(Mutex<Option<OutcomeCallback>>);
+
+type OutcomeCallback = Box<dyn FnOnce(ExternalFrameOutcome) + Send>;
+
+impl ExternalFrameFeedback {
+    fn new(callback: impl FnOnce(ExternalFrameOutcome) + Send + 'static) -> Self {
+        Self(Mutex::new(Some(Box::new(callback))))
+    }
+
+    /// Completes this frame's feedback after encoding its native draw.
+    pub fn accept(&self) {
+        let callback = self.0.lock().take();
+        if let Some(callback) = callback {
+            callback(ExternalFrameOutcome::Accepted);
+        }
+    }
+}
+
+impl fmt::Debug for ExternalFrameFeedback {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExternalFrameFeedback")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ExternalFrameFeedback {
+    fn drop(&mut self) {
+        if let Some(callback) = self.0.get_mut().take() {
+            callback(ExternalFrameOutcome::Rejected);
+        }
+    }
 }
 
 /// Implemented by an external, backend-specific renderer (e.g. a wgpu-based 3D
@@ -109,4 +179,34 @@ pub struct WgpuCompositorBackendCtx<'a> {
     /// composited views are sampled (not rendered into) by this backend, so they
     /// need not match this format.
     pub target_format: wgpu::TextureFormat,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampled_frame_reports_acceptance_once() {
+        let outcome = Arc::new(Mutex::new(None));
+        let feedback = ExternalFrameFeedback::new({
+            let outcome = Arc::clone(&outcome);
+            move |value| assert_eq!(outcome.lock().replace(value), None)
+        });
+        feedback.accept();
+        feedback.accept();
+        drop(feedback);
+        assert_eq!(*outcome.lock(), Some(ExternalFrameOutcome::Accepted));
+    }
+
+    #[test]
+    fn discarded_frame_reports_rejection() {
+        let outcome = Arc::new(Mutex::new(None));
+        let feedback = ExternalFrameFeedback::new({
+            let outcome = Arc::clone(&outcome);
+            move |value| assert_eq!(outcome.lock().replace(value), None)
+        });
+        assert_eq!(*outcome.lock(), None);
+        drop(feedback);
+        assert_eq!(*outcome.lock(), Some(ExternalFrameOutcome::Rejected));
+    }
 }

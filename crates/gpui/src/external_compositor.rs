@@ -23,8 +23,9 @@
 //! generations, frame-in-flight state).
 
 use crate::{DevicePixels, Size};
-use std::any::Any;
+use futures::channel::oneshot;
 use std::fmt;
+use std::{any::Any, collections::HashSet};
 
 /// An opaque handle to a slot registered with an [`ExternalCompositorRegistry`].
 ///
@@ -205,6 +206,7 @@ struct Slot {
     /// call: i.e. the last painted frame the backend has finished handling, in
     /// whatever way (composed and drew it, or skipped it for any reason).
     last_processed_frame: u64,
+    processing_notification: Option<oneshot::Sender<()>>,
 }
 
 impl Slot {
@@ -218,6 +220,7 @@ impl Slot {
             compositor: None,
             last_painted_frame: 0,
             last_processed_frame: 0,
+            processing_notification: None,
         }
     }
 }
@@ -325,6 +328,7 @@ impl ExternalCompositorRegistry {
             compositor: Some(compositor),
             last_painted_frame: 0,
             last_processed_frame: 0,
+            processing_notification: None,
         };
 
         Ok(ExternalSlotHandle { index, generation })
@@ -374,7 +378,8 @@ impl ExternalCompositorRegistry {
     ///   Freeing it now would let the backend's texture disappear out from under a
     ///   still-pending composite, so
     ///   this marks the slot for deferred removal (drained automatically by
-    ///   [`Self::drain_pending_removals`] once composition catches up) and returns
+    ///   [`Self::drain_pending_removals`] after the backend finishes or the window
+    ///   replaces the scene) and returns
     ///   `Ok(`[`UnregisterOutcome::Deferred`]`)`; the slot's resources stay live in
     ///   the meantime, still resolvable by the same handle.
     /// - **Real ABA / unknown handle**: `handle`'s index is out of range, or is
@@ -400,6 +405,7 @@ impl ExternalCompositorRegistry {
         }
 
         let slot = &mut self.slots[index];
+        slot.processing_notification = None;
         if slot.last_painted_frame > slot.last_processed_frame {
             slot.pending_removal = true;
             return Ok(UnregisterOutcome::Deferred {
@@ -471,6 +477,7 @@ impl ExternalCompositorRegistry {
         for slot in &mut self.slots {
             if slot.occupied {
                 slot.context_stale = true;
+                slot.processing_notification = None;
             }
         }
         self.current_context_generation = new_generation;
@@ -510,6 +517,54 @@ impl ExternalCompositorRegistry {
         }
     }
 
+    /// Notifies an observer when the backend next processes this live slot.
+    ///
+    /// An abandoned layout does not notify the observer. Replacing the observer,
+    /// unregistering the slot, or losing its graphics context cancels the wait.
+    pub fn notify_when_processed(
+        &mut self,
+        handle: ExternalSlotHandle,
+    ) -> Option<oneshot::Receiver<()>> {
+        let slot = self.resolve_mut(handle)?;
+        if slot.context_stale || slot.pending_removal {
+            return None;
+        }
+        let (sender, receiver) = oneshot::channel();
+        slot.processing_notification = Some(sender);
+        Some(receiver)
+    }
+
+    pub(crate) fn replace_scene(
+        &mut self,
+        previous_handles: impl IntoIterator<Item = ExternalSlotHandle>,
+        current_handles: impl IntoIterator<Item = ExternalSlotHandle>,
+        frame: u64,
+    ) {
+        let current_handles: HashSet<_> = current_handles.into_iter().collect();
+        // Cached paint can replay primitives without going through Window's paint method.
+        for &handle in &current_handles {
+            self.mark_painted(handle, frame);
+        }
+
+        for handle in previous_handles {
+            if !current_handles.contains(&handle)
+                && let Some(slot) = self.resolve_mut(handle)
+            {
+                // This scene can no longer be presented. Retire its paint without
+                // reporting a backend attempt to observers.
+                slot.last_processed_frame = slot.last_painted_frame;
+            }
+        }
+        self.drain_pending_removals();
+    }
+
+    pub(crate) fn needs_processing(&self, handle: ExternalSlotHandle) -> bool {
+        // A slot pending removal still owes the current scene its last draw.
+        self.resolve(handle).is_some_and(|slot| {
+            !slot.context_stale && slot.last_processed_frame < slot.last_painted_frame
+        })
+    }
+
     /// Records that `handle`'s slot was processed this frame by the backend: its
     /// most recently painted frame was either composed and drawn, or skipped for
     /// any reason (not ready yet, a lost graphics context, a stale context
@@ -529,6 +584,10 @@ impl ExternalCompositorRegistry {
     pub fn mark_processed(&mut self, handle: ExternalSlotHandle) {
         if let Some(slot) = self.resolve_mut(handle) {
             slot.last_processed_frame = slot.last_painted_frame;
+            if let Some(sender) = slot.processing_notification.take() {
+                // The observation task may already have been cancelled.
+                let _cancelled = sender.send(());
+            }
         }
     }
 
@@ -560,8 +619,9 @@ impl ExternalCompositorRegistry {
     /// Frees every slot marked for deferred removal whose last painted frame has
     /// since been processed (`last_processed_frame >= last_painted_frame`; see
     /// [`Self::mark_processed`]). Called by the backend renderer once per frame,
-    /// after the frame that processed those slots actually landed (e.g. after the
-    /// main encoder submit succeeded). This is a backend API, not for app use.
+    /// after handling the scene, when it no longer needs registry resources for its
+    /// draw. The window also drains slots when it discards a superseded scene.
+    /// This is a backend API, not for app use.
     #[doc(hidden)]
     pub fn drain_pending_removals(&mut self) {
         for index in 0..self.slots.len() {
@@ -592,6 +652,7 @@ impl ExternalCompositorRegistry {
             slot.pending_removal = false;
             slot.descriptor = None;
             slot.compositor = None;
+            slot.processing_notification = None;
             self.free_indices.push(index);
         }
     }
@@ -937,3 +998,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "external_compositor/lifecycle_tests.rs"]
+mod lifecycle_tests;

@@ -2337,6 +2337,7 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, _| {
                         if window.invalidator.is_dirty()
+                            || (window.needs_present.get() && window.is_visible())
                             || !window.next_frame_callbacks.borrow().is_empty()
                             || window.scene_animation_interval.get().is_some()
                         {
@@ -2815,6 +2816,9 @@ impl Window {
         let visibility = self.platform_window.visibility();
         if self.visibility != visibility {
             self.visibility = visibility;
+            if visibility.is_visible() && self.needs_present.get() {
+                self.platform_window.schedule_frame();
+            }
             #[cfg(feature = "profiler")]
             profiler::journal::record_window_visibility(self.handle.window_id(), visibility);
             self.visibility_observers
@@ -4248,6 +4252,23 @@ impl Window {
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "windows", feature = "windows-external-compositor")
+        ))]
+        {
+            let discarded = &self.next_frame.scene.external_compositors;
+            let current = &self.rendered_frame.scene.external_compositors;
+            if (!discarded.is_empty() || !current.is_empty())
+                && let Some(registry) = self.external_compositor_registry()
+            {
+                registry.borrow_mut().replace_scene(
+                    discarded.iter().map(|primitive| primitive.handle),
+                    current.iter().map(|primitive| primitive.handle),
+                    self.frame_counter,
+                );
+            }
+        }
         self.next_frame.clear();
         self.image_atlas_cache.finish_frame(
             self.sprite_atlas.as_ref(),
@@ -4355,7 +4376,28 @@ impl Window {
                 || self.scene_animation_interval.get().is_some(),
             self.scene_animation_interval.get().is_some(),
         );
-        self.needs_present.set(false);
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "windows", feature = "windows-external-compositor")
+        ))]
+        let retry = {
+            let compositors = &self.rendered_frame.scene.external_compositors;
+            !compositors.is_empty()
+                && self.external_compositor_registry().is_some_and(|registry| {
+                    let registry = registry.borrow();
+                    compositors
+                        .iter()
+                        .any(|primitive| registry.needs_processing(primitive.handle))
+                })
+        };
+        #[cfg(not(any(
+            target_os = "macos",
+            all(target_os = "windows", feature = "windows-external-compositor")
+        )))]
+        let retry = false;
+        // The backend can defer before processing this scene, for example when
+        // Metal cannot acquire a drawable. Keep the existing scene for a later present.
+        self.needs_present.set(retry);
         profiling::finish_frame!();
     }
 
@@ -6065,23 +6107,30 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor")))]
-        self.next_frame
-            .scene
-            .insert_primitive(crate::ExternalCompositorPrimitive {
+        #[cfg(any(
+            target_os = "macos",
+            all(target_os = "windows", feature = "windows-external-compositor")
+        ))]
+        {
+            let primitive = crate::ExternalCompositorPrimitive {
                 order: 0,
                 bounds: self.snap_bounds(bounds),
                 content_mask: self.snapped_content_mask(),
                 handle,
-            });
-        #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-external-compositor"))))]
-        let _ = bounds;
-
-        if let Some(registry) = self.external_compositor_registry() {
-            registry
-                .borrow_mut()
-                .mark_painted(handle, self.frame_counter);
+            };
+            if self.next_frame.scene.try_insert_primitive(primitive.into())
+                && let Some(registry) = self.external_compositor_registry()
+            {
+                registry
+                    .borrow_mut()
+                    .mark_painted(handle, self.frame_counter);
+            }
         }
+        #[cfg(not(any(
+            target_os = "macos",
+            all(target_os = "windows", feature = "windows-external-compositor")
+        )))]
+        let _ = (bounds, handle);
     }
 
     /// Removes an image from the sprite atlas.

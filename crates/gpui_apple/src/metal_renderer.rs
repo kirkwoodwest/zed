@@ -532,6 +532,8 @@ impl MetalRenderer {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
+                #[cfg(target_os = "macos")]
+                self.mark_external_scene_processed(scene);
                 return;
             }
         };
@@ -545,13 +547,16 @@ impl MetalRenderer {
             command_buffer.commit();
         }
         #[cfg(target_os = "macos")]
-        {
-            let mut registry = self.external_composition.registry.borrow_mut();
-            for primitive in &scene.external_compositors {
-                registry.mark_processed(primitive.handle);
-            }
-            registry.drain_pending_removals();
+        self.mark_external_scene_processed(scene);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mark_external_scene_processed(&self, scene: &Scene) {
+        let mut registry = self.external_composition.registry.borrow_mut();
+        for primitive in &scene.external_compositors {
+            registry.mark_processed(primitive.handle);
         }
+        registry.drain_pending_removals();
     }
 
     #[cfg(target_os = "macos")]
